@@ -318,7 +318,7 @@ processes:
       diagnostics: true
       diag_list: [conc]
     volcano:
-      activate: true
+      activate: false  # off for a baseline comparable with CECE, which has no point path yet
       scale_factor: 1.0
       source_file: "ExtData/volcanic/so2_volcanic_emissions_Carns.%y4%m2%d2.rc"
       format: "volcano"      # triggers the point-source reader + 3D injector
