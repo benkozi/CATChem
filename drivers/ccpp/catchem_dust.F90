@@ -14,6 +14,8 @@ module catchem_dust_driver
                                    catchem_ccpp_bind_met_vertical, catchem_ccpp_gather, catchem_ccpp_run_selected, &
                                    catchem_ccpp_stage_tendency
    use catchem_ccpp_conversion, only: catchem_gfs_density_state
+   use catchem_emis_list, only: catchem_emis_list_t
+   use catchem_emis_met, only: catchem_emis_bind_met_targets
    implicit none
    private
    public :: catchem_dust_driver_register, catchem_dust_driver_init, catchem_dust_driver_run, catchem_dust_driver_final
@@ -100,6 +102,8 @@ contains
    !> \param soilm Soil moisture by soil layer; the Ginoux surface-moisture fallback uses layer one.
    !> \param gwetTop Normalized soil wetness supplied by the host when available.
    !> \param ssm Surface soil moisture supplied directly when available.
+   !> \param first_column The host's index of this call's first column: where the block starts in a list field.
+   !> \param emis_list The host's emission fields; the ones the emission map sends to a dust input are bound from it.
    !> \param errmsg Error detail on failure.
    !> \param errflg CCPP error code, zero on success.
    !> \section arg_table_catchem_dust_driver_run Argument Table
@@ -108,7 +112,7 @@ contains
    subroutine catchem_dust_driver_run(context_id, context_generation, interval_id, interval_token, site, subcycle, &
                                       duration_seconds, constituents, air_pressure, air_temperature, specific_humidity, &
                                 pedge, soilm, clayfrac, frlake, frsno, gvf, lai, landfrac, lwi, rdrag, sandfrac, gwetTop, ssm, ts, &
-                                      u10m, v10m, ustar, ustar_threshold, z0, errmsg, errflg)
+                                      u10m, v10m, ustar, ustar_threshold, z0, first_column, emis_list, errmsg, errflg)
       integer(c_int), intent(in) :: context_id
       integer(c_int64_t), intent(in) :: context_generation, interval_id, interval_token
       character(len=*), intent(in) :: site
@@ -123,6 +127,8 @@ contains
       integer, optional, intent(in) :: lwi(:)
       real(kind_phys), optional, intent(in), target, contiguous :: rdrag(:), sandfrac(:), gwetTop(:), ssm(:), ts(:)
       real(kind_phys), optional, intent(in), target, contiguous :: u10m(:), v10m(:), ustar(:), ustar_threshold(:), z0(:)
+      integer, intent(in) :: first_column
+      type(catchem_emis_list_t), intent(in) :: emis_list
       character(len=*), intent(out) :: errmsg
       integer, intent(out) :: errflg
       type(ccpp_context_handle) :: handle
@@ -131,6 +137,7 @@ contains
       real(c_double), allocatable :: initial_staging(:, :, :)
       real(kind_phys), allocatable :: integer_mask_as_real(:)
       real(kind_phys), allocatable :: ginoux_surface_moisture(:)
+      real(kind_phys), allocatable :: roughness_metres(:)
       real(kind_phys), allocatable :: host_density(:, :), dry_density(:, :), host_number_density(:, :), &
                                       dry_number_density(:, :)
       real(kind_phys), allocatable :: delp(:, :)
@@ -228,8 +235,13 @@ contains
       if (errflg /= 0) return
       call bind_2d(handle, 'USTAR_THRESHOLD', ustar_threshold, errmsg, errflg)
       if (errflg /= 0) return
-      call bind_2d(handle, 'Z0', z0, errmsg, errflg)
-      if (errflg /= 0) return
+      ! The host's roughness length is in cm (the GFS zorl), as the dry deposition scheme takes it.
+      if (present(z0)) then
+         allocate (roughness_metres(size(z0)))
+         roughness_metres = z0/100.0_kind_phys
+         call catchem_ccpp_bind_met_2d(handle, 'Z0', roughness_metres, errmsg, errflg)
+         if (errflg /= 0) return
+      end if
       if (present(lwi)) then
          allocate (integer_mask_as_real(size(lwi)))
          integer_mask_as_real = real(lwi, kind_phys)
@@ -272,6 +284,11 @@ contains
          call catchem_ccpp_bind_met_2d(handle, 'SSM', ginoux_surface_moisture, errmsg, errflg)
          if (errflg /= 0) return
       end if
+      ! The dust inputs the emission map names (clay and sand fractions, sediment supply, drag partition,
+      ! threshold velocity) are fields of the host's emission list. They are bound last, as the NUOPC cap
+      ! binds them, so a configured input replaces a host fallback of the same name.
+      call catchem_emis_bind_met_targets(handle, emis_list, first_column, size(air_pressure, 1), errmsg, errflg)
+      if (errflg /= 0) return
       allocate (staging(size(constituents, 1), size(constituents, 2), size(host_to_catchem)))
       ! Gather the complete mapped constituent state into CATChem staging arrays.
       call catchem_ccpp_gather(handle, host_to_catchem, constituents, host_density, dry_density, &

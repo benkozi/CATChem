@@ -18,6 +18,8 @@ module catchem_settling_driver
    private
    public :: catchem_settling_driver_register, catchem_settling_driver_init, catchem_settling_driver_run, &
              catchem_settling_driver_final
+   ! The emission scheme derives the same humidity for the biomass-burning limiter.
+   public :: settling_relative_humidity
 contains
 
    !> \brief Register the configured mechanism's complete constituent set with CCPP.

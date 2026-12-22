@@ -44,6 +44,8 @@ module catchem_nuopc_emis_mod
    use catchem_nuopc_emis_data_mod, only: ExtEmisDataType, ExtEmisCategoryType, ExtEmisFieldType
    use catchem_emis_apply_mod, only: ek => catchem_emis_kind, catchem_emis_rule_t, catchem_emis_target_t, &
       catchem_emis_apply_field
+   use catchem_emis_core_mod, only: catchem_emis_mie_init, catchem_emis_mie_factor, catchem_emis_mie_release, &
+      catchem_emis_core_targets
 
    implicit none
    private
@@ -67,7 +69,6 @@ module catchem_nuopc_emis_mod
    !! from the top-level "mie:" config section in catchem_emis_init and
    !! released in catchem_emis_finalize. 0 means "no tables loaded"; the
    !! biomass-burning AOT limiter then degrades to factor=1 with a warning.
-   integer(c_int), save :: emis_mie_handle = 0_c_int
 
    interface
       integer(c_int) function catchem_config_has_emission_mapping(core_ptr) bind(C, name="catchem_config_has_emission_mapping")
@@ -303,7 +304,7 @@ contains
       integer, intent(out) :: rc
 
       ! Local variables
-      integer :: localrc, icat, n_categories, active_category_index
+      integer :: localrc, icat, n_categories, active_category_index, mie_rc
       logical :: extemis_activate, category_active
       character(len=EMIS_MAXSTR) :: msg, category_name, c_buf
       character(len=*), parameter :: pName = 'catchem_emis_init'
@@ -418,8 +419,10 @@ contains
       ! biomass-burning AOT limiter (run_emission_mie_factor). Failure is
       ! non-fatal: the limiter degrades to factor=1 with a runtime warning.
       if (extemis_activate) then
-         call catchem_emis_init_mie(core_ptr, localrc)
-         if (localrc /= CC_SUCCESS) then
+         call catchem_emis_mie_init(core_ptr, mie_rc, msg)
+         if (len_trim(msg) > 0) call ESMF_LogWrite(trim(msg), merge(ESMF_LOGMSG_INFO, ESMF_LOGMSG_WARNING, mie_rc == CC_SUCCESS), &
+            rc=localrc)
+         if (mie_rc /= CC_SUCCESS) then
             call ESMF_LogWrite(trim(pName)//': Mie optics tables unavailable; '// &
                'biomass-burning AOT limiter disabled (factor=1)', ESMF_LOGMSG_WARNING, rc=localrc)
          end if
@@ -429,92 +432,6 @@ contains
          ESMF_LOGMSG_INFO, rc=localrc)
 
    end subroutine catchem_emis_init
-
-   !> \brief Load the Mie optics tables declared in the top-level "mie:" YAML
-   !! section into a context owned by this emission driver.
-   !!
-   !! The settling process owns a separate context for its own science path;
-   !! the bridge registry supports multiple independent owners, so the
-   !! emission driver creates and releases its own handle. On any failure the
-   !! handle stays 0 and compute_bb_emission_factor degrades gracefully.
-   !!
-   !! \param[in]  core_ptr C pointer to the CATChem core (config manager)
-   !! \param[out] rc Return code (CC_SUCCESS when a context was created)
-   subroutine catchem_emis_init_mie(core_ptr, rc)
-      implicit none
-
-      type(c_ptr), intent(in) :: core_ptr
-      integer, intent(out) :: rc
-
-      integer :: n_files, idx, localrc
-      integer(c_int) :: init_rc
-      character(len=EMIS_MAXSTR) :: mie_dir, msg
-      character(kind=c_char), allocatable :: type_names(:,:), file_paths(:,:)
-      character(len=32) :: type_name
-      character(len=512) :: file_name, joined
-      character(len=*), parameter :: pName = 'catchem_emis_init_mie'
-
-      rc = CC_FAILURE
-      if (.not. c_associated(core_ptr)) return
-      if (emis_mie_handle /= 0_c_int) then
-         rc = CC_SUCCESS   ! already initialized
-         return
-      end if
-
-      n_files = catchem_config_get_mie_file_count(core_ptr)
-      if (n_files <= 0) return
-
-      call catchem_config_get_mie_directory(core_ptr, mie_dir, int(EMIS_MAXSTR,c_int))
-      call clean_c_string(mie_dir)
-      if (len_trim(mie_dir) == 0) mie_dir = './'
-
-      allocate(type_names(32,n_files), file_paths(512,n_files))
-      type_names = ' '
-      file_paths = ' '
-      do idx = 1, n_files
-         call catchem_config_get_mie_file_at(core_ptr, int(idx-1,c_int), type_name, 32_c_int, &
-            file_name, 512_c_int)
-         call clean_c_string(type_name)
-         call clean_c_string(file_name)
-         if (trim(mie_dir) == './') then
-            joined = trim(file_name)
-         else
-            joined = trim(mie_dir)//'/'//trim(file_name)
-         end if
-         call f_string_to_c(trim(type_name), type_names(:,idx), 32)
-         call f_string_to_c(trim(joined), file_paths(:,idx), 512)
-      end do
-
-      call run_settling_mie_init(int(n_files,c_int), type_names, file_paths, emis_mie_handle, init_rc)
-      deallocate(type_names, file_paths)
-      if (init_rc /= 0_c_int .or. emis_mie_handle <= 0_c_int) then
-         write(msg, '(A,I0)') trim(pName)//': optics table load failed, file #', init_rc
-         call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_WARNING, rc=localrc)
-         emis_mie_handle = 0_c_int
-         return
-      end if
-
-      write(msg, '(A,I0,A)') trim(pName)//': loaded ', n_files, ' Mie optics tables for the BB emission limiter'
-      call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_INFO, rc=localrc)
-      rc = CC_SUCCESS
-   end subroutine catchem_emis_init_mie
-
-   !> \brief Copy a Fortran string into a blank-padded C character array.
-   !! \param[in]  fstr Fortran string
-   !! \param[out] carr C character array (blank padded, no NUL required by the bridge)
-   !! \param[in]  arr_len declared length of carr
-   subroutine f_string_to_c(fstr, carr, arr_len)
-      implicit none
-      character(len=*), intent(in) :: fstr
-      integer, intent(in) :: arr_len
-      character(kind=c_char), intent(out) :: carr(arr_len)
-      integer :: i, n
-      carr = ' '
-      n = min(len_trim(fstr), arr_len)
-      do i = 1, n
-         carr(i) = fstr(i:i)
-      end do
-   end subroutine f_string_to_c
 
    !> \brief Update emission data for current time
    !!
@@ -1506,71 +1423,6 @@ contains
 
    end subroutine catchem_emis_read_regrid
 
-   !> \brief The biomass-burning limiter the cap hands to the shared emission step
-   !!
-   !! Prevents unrealistically high aerosol optical thickness from biomass burning emissions: the core
-   !! computes the extinction AOT the emission would produce from the cap's Mie optics tables and returns a
-   !! factor per column (GOCART2G CAEmission pattern). The interface is catchem_emis_bb_factor_i; the flux and
-   !! the humidity arrive as columns by levels, the layout the core reads, so nothing is repacked.
-   !!
-   !! \param[in]  n_columns, n_levels  Extents
-   !! \param[in]  flux          Emission flux after vertical distribution [kg/m2/s]
-   !! \param[in]  rh            Relative humidity
-   !! \param[in]  mie_name      Optics class of the target species
-   !! \param[in]  scale_factor  Species-specific scale factor from the mapping
-   !! \param[in]  dt            Time step [s]
-   !! \param[out] factor        Scaling factor [0..1] per column; 1 when the limiter is not available
-   !! \param[out] rc            CC_FAILURE when no optics tables are loaded or the core refuses
-   subroutine compute_bb_emission_factor(n_columns, n_levels, flux, rh, mie_name, scale_factor, dt, factor, rc)
-      implicit none
-
-      integer, intent(in) :: n_columns, n_levels
-      real(ek), intent(in) :: flux(n_columns, n_levels)
-      real(ek), intent(in) :: rh(n_columns, n_levels)
-      character(len=*), intent(in) :: mie_name
-      real(ek), intent(in) :: scale_factor
-      real(ek), intent(in) :: dt
-      real(ek), intent(out) :: factor(n_columns)
-      integer, intent(out) :: rc
-      character(kind=c_char) :: mie_name_c(64)
-      integer(c_int) :: limiter_rc
-      integer :: i
-
-      interface
-         subroutine run_emission_mie_factor(mie_handle, n_columns, n_levels, mie_name_c, flux, rh, &
-            scale_factor, dt, factor, limiter_rc) bind(C, name='run_emission_mie_factor')
-            import :: c_int, c_double, c_char
-            integer(c_int), value :: mie_handle
-            integer(c_int), value :: n_columns, n_levels
-            character(kind=c_char), intent(in) :: mie_name_c(64)
-            real(c_double), intent(in) :: flux(n_columns,n_levels), rh(n_columns,n_levels)
-            real(c_double), value :: scale_factor, dt
-            real(c_double), intent(out) :: factor(n_columns)
-            integer(c_int), intent(out) :: limiter_rc
-         end subroutine run_emission_mie_factor
-      end interface
-
-      factor = 1.0_ek
-      if (emis_mie_handle == 0_c_int) then
-         ! No optics tables loaded (mie: section absent or init failed); the
-         ! shared step retains the emissions and returns a warning.
-         rc = CC_FAILURE
-         return
-      end if
-      mie_name_c = c_null_char
-      do i = 1, min(len_trim(mie_name), 63)
-         mie_name_c(i) = mie_name(i:i)
-      end do
-      call run_emission_mie_factor(emis_mie_handle, int(n_columns,c_int), int(n_levels,c_int), mie_name_c, &
-         flux, rh, scale_factor, dt, factor, limiter_rc)
-      if (limiter_rc == 0_c_int) then
-         rc = CC_SUCCESS
-      else
-         factor = 1.0_ek
-         rc = CC_FAILURE
-      end if
-   end subroutine compute_bb_emission_factor
-
    !> \brief Apply one category's emissions to the chemical state
    !!
    !! The glue between the cap and the drivers' shared emission step (catchem_emis_apply_mod): the
@@ -1597,12 +1449,12 @@ contains
       integer, intent(in) :: nlev
       integer, intent(out) :: rc
 
-      integer :: localrc, applyrc, ifield, ispec, n_mapped_species, ntarget
+      integer :: localrc, applyrc, ifield, ntarget
+#ifdef CATCHEM_TRACE_NUOPC
+      integer :: ispec
+#endif
       integer :: nx, ny, nz, ncol, c, k, hh, mm, ss, n_species
       character(len=EMIS_MAXSTR) :: msg, apply_msg, field_name, category_name
-      character(len=64) :: mapped_species_name, species_mie_name
-      real(c_double) :: scale_factor
-      integer(c_int) :: species_index
       character(len=*), parameter :: pName = 'catchem_emis_apply'
       logical :: from_import
 
@@ -1620,13 +1472,6 @@ contains
             import :: c_ptr
             type(c_ptr), value :: core_ptr
          end function
-         subroutine catchem_state_get_species_mie_name(state_ptr, index, name_out) &
-            bind(C, name="catchem_state_get_species_mie_name")
-            import :: c_ptr, c_int, c_char
-            type(c_ptr), value :: state_ptr
-            integer(c_int), value :: index
-            character(kind=c_char), intent(out) :: name_out(*)
-         end subroutine
          integer(c_int) function catchem_state_get_species_conc_pointer_checked( &
             state_ptr, index, dim1, dim2, ptr_out) bind(C, name="catchem_state_get_species_conc_pointer_checked")
             import :: c_ptr, c_int
@@ -1728,31 +1573,7 @@ contains
 
          ! The tracers this field maps to. A target that is not a species (a MET_ alias: the meteorological
          ! fields are bound in the state manager by bind_static_field) is not an emission.
-         n_mapped_species = catchem_config_get_emission_species_map_count(core_ptr, trim(category_name) // c_null_char, trim(field_name) // c_null_char)
-         if (.not. allocated(targets)) allocate(targets(max(1, n_mapped_species)))
-         if (size(targets) < n_mapped_species) then
-            deallocate(targets)
-            allocate(targets(n_mapped_species))
-         end if
-         ntarget = 0
-         do ispec = 1, n_mapped_species
-            call catchem_config_get_emission_species_map_at(core_ptr, trim(category_name) // c_null_char, trim(field_name) // c_null_char, ispec - 1, &
-               mapped_species_name, 64_c_int, scale_factor, species_index)
-            call clean_c_string(mapped_species_name)
-            if (species_index <= 0) cycle
-
-            ntarget = ntarget + 1
-            targets(ntarget)%name = mapped_species_name
-            targets(ntarget)%index = int(species_index)
-            targets(ntarget)%scale = scale_factor
-            targets(ntarget)%is_gas = (catchem_state_is_species_gas(state_ptr, species_index) /= 0)
-            targets(ntarget)%mw = 0.0_ek
-            if (targets(ntarget)%is_gas) targets(ntarget)%mw = catchem_state_get_species_mw(state_ptr, species_index)
-            species_mie_name = ''
-            call catchem_state_get_species_mie_name(state_ptr, species_index, species_mie_name)
-            call clean_c_string(species_mie_name)
-            targets(ntarget)%mie_name = species_mie_name
-         end do
+         call catchem_emis_core_targets(core_ptr, state_ptr, category_name, field_name, targets, ntarget)
          if (ntarget == 0) cycle
 
          ! The tracer buffer: one host array of columns by levels by species (species 1 is its start).
@@ -1783,7 +1604,7 @@ contains
             rule%reverse_vertical = category%reverse_vertical
             call catchem_emis_apply_field(rule, ntarget, targets, ncol, nz, size(category%fields(ifield)%import_cols, 2), &
                category%fields(ifield)%import_cols, f_delp, f_airden, real(dt, ek), hh, mm, ss, n_species, f_chem, work, &
-               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=compute_bb_emission_factor)
+               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=catchem_emis_mie_factor)
          else
             ! The readers left the field on the model's levels, already flipped where the file needs it.
             rule%surface_only = .false.
@@ -1795,7 +1616,7 @@ contains
                category%fields(ifield)%emission_data(:,:,:,1), &
 #endif
                f_delp, f_airden, real(dt, ek), hh, mm, ss, n_species, f_chem, work, &
-               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=compute_bb_emission_factor)
+               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=catchem_emis_mie_factor)
          end if
          if (applyrc /= CC_SUCCESS) then
             call ESMF_LogWrite(trim(pName)//': '//trim(apply_msg), ESMF_LOGMSG_ERROR, rc=localrc)
@@ -2686,10 +2507,7 @@ contains
       call catchem_regrid_cleanup(ext_emis_data%regrid_cache, rc=localrc)
 
       ! Release the emission driver's Mie optics-table context
-      if (emis_mie_handle /= 0_c_int) then
-         call run_settling_mie_release(emis_mie_handle)
-         emis_mie_handle = 0_c_int
-      end if
+      call catchem_emis_mie_release()
 
       call ESMF_LogWrite(trim(pName)//': Emission data finalized', &
          ESMF_LOGMSG_INFO, rc=localrc)

@@ -156,7 +156,7 @@
 [cloud_fraction]
   standard_name = instantaneous_3d_cloud_fraction
   units = frac
-  dimensions = (horizontal_dimension,vertical_layer_dimension)
+  dimensions = (horizontal_dimension,adjusted_vertical_layer_dimension_for_radiation)
   type = real | kind = kind_phys
   intent = in
 [surface_pressure]

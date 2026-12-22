@@ -16,6 +16,9 @@ set(
   catchem_photolysis.F90
   catchem_gaschem.F90
   catchem_apply_tendency.F90
+  catchem_emis_list.F90
+  catchem_emis_met.F90
+  catchem_emis_driver.F90
 )
 
 # The retained monolithic compatibility prototype intentionally accepts host

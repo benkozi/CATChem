@@ -2,6 +2,9 @@ set(
   _srcs
   CATChem_API.F90
   CATChem_CCPP_Context.F90
+  # What every driver's emission step asks of the core (the tracers a field maps to, the biomass-burning
+  # limiter): one module for the NUOPC cap and the CCPP emission scheme.
+  ../../drivers/shared/catchem_emis_core_mod.F90
   catchem_musica_registration.cpp
 )
 add_library(CATChem ${_srcs})

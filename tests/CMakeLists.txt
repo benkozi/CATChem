@@ -228,6 +228,33 @@ if(CATCHEM_BUILD_CCPP)
   )
   catchem_label_tests("ccpp;restart;capability" test_ccpp_restart_capability)
 
+  if(CATCHEM_CCPP_TEST_STUBS)
+    # The emission field list of the CCPP drivers, with the stub `machine` for kind_phys: the list module
+    # alone, so the test does not need the framework modules the whole interface library does.
+    add_executable(
+      test_emis_list
+      test_emis_list.F90
+      ${PROJECT_SOURCE_DIR}/drivers/ccpp/catchem_emis_list.F90
+    )
+    target_link_libraries(
+      test_emis_list
+      PRIVATE catchem_ccpp_test_stubs CATChem_core
+    )
+    target_include_directories(
+      test_emis_list
+      PRIVATE ${CMAKE_BINARY_DIR}/include ${CMAKE_BINARY_DIR}/ccpp-test-modules
+    )
+    set_target_properties(
+      test_emis_list
+      PROPERTIES
+        Fortran_MODULE_DIRECTORY
+          ${CMAKE_CURRENT_BINARY_DIR}/test_emis_list_modules
+        LINKER_LANGUAGE Fortran
+    )
+    add_test(NAME test_emis_list COMMAND test_emis_list)
+    catchem_label_tests("ccpp;emissions" test_emis_list)
+  endif()
+
   add_executable(test_ccpp_layout test_ccpp_layout.F90)
   target_link_libraries(test_ccpp_layout PRIVATE CCPP_CATChem_interface)
   target_include_directories(

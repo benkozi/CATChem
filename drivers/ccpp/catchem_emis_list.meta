@@ -1,0 +1,13 @@
+[ccpp-table-properties]
+  name = catchem_emis_list_t
+  type = ddt
+
+[ccpp-arg-table]
+  name = catchem_emis_list_t
+  type = ddt
+[nfields]
+  standard_name = number_of_catchem_emission_fields
+  long_name = emission fields in the list
+  units = count
+  dimensions = ()
+  type = integer
