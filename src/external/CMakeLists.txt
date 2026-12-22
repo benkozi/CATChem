@@ -5,6 +5,10 @@ add_library(
   catchem_utilities
   ../process/catchem_bridge_utilities.F90
   ../process/catchem_emis_time_mod.F90
+  # The emission step the drivers share (the NUOPC cap, the CCPP emission
+  # scheme): plain arrays, no ESMF and no CCPP, so it lives beside the other
+  # pure emission helper and every driver gets it through this library.
+  ../../drivers/shared/catchem_emis_apply_mod.F90
 )
 
 set_target_properties(

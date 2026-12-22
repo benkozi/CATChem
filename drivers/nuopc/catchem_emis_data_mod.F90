@@ -74,10 +74,14 @@ MODULE catchem_nuopc_emis_data_mod
       LOGICAL                       :: is_loaded = .false. !< Data loading status
       LOGICAL                       :: is_valid = .false.  !< Data validation status
       CHARACTER(LEN=32)             :: interpolation_method = 'bilinear' !< Spatial interpolation method
-      !> A connected NUOPC import (reference-shared provider memory, nx x ny x nlev on the model grid) that
-      !! replaces the file readers for this field; set by catchem_emis_bind_import, read every step by
-      !! catchem_emis_copy_imports. Level 1 is the surface.
+      !> A connected NUOPC import (reference-shared provider memory on the model grid, nx x ny x nlev or
+      !! nx x ny x 1) that replaces the file readers for this field; set by catchem_emis_bind_import and
+      !! read in place every step by catchem_emis_apply. Level 1 is the surface. An import-fed field has
+      !! no emission_data.
       REAL(ESMF_KIND_R8), POINTER   :: import_data(:,:,:) => null()
+      !> import_data's memory as columns (nx*ny) by levels, the shape the shared emission step reads.
+      REAL(ESMF_KIND_R8), POINTER, CONTIGUOUS :: import_cols(:,:) => null()
+      INTEGER                       :: import_surface_level = 1 !< The level of import_data that is the surface (the last one of a top-down 3-D field)
       LOGICAL                       :: from_import = .false. !< True when import_data is the source of this field
    CONTAINS
       !> \brief Initialize emission field with metadata
@@ -321,6 +325,9 @@ CONTAINS
 
       if (allocated(this%emission_data)) deallocate(this%emission_data)
       if (allocated(this%emission_data_model)) deallocate(this%emission_data_model)
+      ! The import pointers are the provider's memory: drop the references, never deallocate.
+      nullify(this%import_data, this%import_cols)
+      this%from_import = .false.
       if (allocated(this%lat)) deallocate(this%lat)
       if (allocated(this%lon)) deallocate(this%lon)
       if (allocated(this%stkdm)) deallocate(this%stkdm)

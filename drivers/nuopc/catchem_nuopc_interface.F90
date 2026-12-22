@@ -1414,13 +1414,25 @@ contains
 
       rc = CC_SUCCESS
 
-      ! emission_data is the canonical current field.  For temporally
+      ! emission_data is the canonical current field of a file-fed category
+      ! (an import-fed one is read from the provider's memory).  For temporally
       ! interpolated categories catchem_emis_blend_time has already combined
       ! interp_data_t1/interp_data_t2 into emission_data before this routine
       ! runs.  Reading interp_data_t1 here would feed the old bracket into the
       ! process while AQMIO diagnostics (and the legacy metstate path) report
       ! the blended field.
-      if (allocated(src_field%emission_data)) then
+      if (src_field%from_import .and. associated(src_field%import_data)) then
+         ! An import-fed field has no emission_data: read the surface level of the provider's memory.
+         nx = size(src_field%import_data, 1)
+         ny = size(src_field%import_data, 2)
+         if (size(src_field%import_data, 3) < 1) return
+         if (.not. allocated(met_buffer) .or. size(met_buffer, 1) /= nx .or. size(met_buffer, 2) /= ny) then
+            if (allocated(met_buffer)) deallocate(met_buffer)
+            allocate(met_buffer(nx, ny))
+         end if
+         met_buffer = real(src_field%import_data(:, :, lbound(src_field%import_data, 3) + &
+            src_field%import_surface_level - 1), c_double) * scale
+      else if (allocated(src_field%emission_data)) then
          nx = size(src_field%emission_data, 1)
          ny = size(src_field%emission_data, 2)
          if (size(src_field%emission_data, 3) < 1 .or. size(src_field%emission_data, 4) < 1) return

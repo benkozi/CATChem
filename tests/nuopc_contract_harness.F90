@@ -357,7 +357,7 @@ program nuopc_contract_harness
    use catchem_nuopc_interface, only: load_field_config, transform_nuopc_to_catchem, &
       transform_catchem_to_nuopc, field_config, cc_wrap_type, update_pm_diagnostics, &
       catchem_emis_bind_imports
-   use catchem_nuopc_emis_mod, only: catchem_emis_init, catchem_emis_copy_imports
+   use catchem_nuopc_emis_mod, only: catchem_emis_init
    use catchem_bridge_error, only: CC_SUCCESS
    use catchem_bridge_precision, only: fp, exact_equal
    use CATChem_API, only: CATChem_Model
@@ -730,6 +730,24 @@ program nuopc_contract_harness
    call check(rc, "StateRemove the unshared field")
    call ESMF_FieldDestroy(bad_field, rc=rc)
    call check(rc, "FieldDestroy the unshared field")
+   ! A surface flux may arrive with one level (a thin export): accepted, and read as one level.
+   bad_field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
+      ungriddedLBound=(/1/), ungriddedUBound=(/1/), name='extemis_anthro_NO', rc=rc)
+   call check(rc, "FieldCreate a one-level extemis_anthro_NO")
+   call set_share_status(bad_field, 'shared')
+   call ESMF_StateAdd(importState, (/bad_field/), rc=rc)
+   call check(rc, "StateAdd a one-level extemis_anthro_NO")
+   call catchem_emis_bind_imports(cc_wrap, importState, rc)
+   if (rc /= ESMF_SUCCESS) error stop 'an emission import with one level was refused'
+   ino = cc_wrap%ext_emis%categories(anthro_idx)%find_field('NO')
+   if (ino <= 0) error stop 'anthro/NO is not a field of the anthro category'
+   if (any(shape(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%import_cols) /= (/nx*ny, 1/))) &
+      error stop 'a one-level import is not read as (nx*ny, 1)'
+   print *, 'PASS: emission import with one level is accepted and read as one level'
+   call ESMF_StateRemove(importState, (/'extemis_anthro_NO'/), rc=rc)
+   call check(rc, "StateRemove the one-level field")
+   call ESMF_FieldDestroy(bad_field, rc=rc)
+   call check(rc, "FieldDestroy the one-level field")
    field = ESMF_FieldCreate(grid, typekind=ESMF_TYPEKIND_R8, &
       ungriddedLBound=(/1/), ungriddedUBound=(/nz/), name='extemis_anthro_NO', rc=rc)
    call check(rc, "FieldCreate extemis_anthro_NO")
@@ -743,17 +761,20 @@ program nuopc_contract_harness
    if (rc /= ESMF_SUCCESS) error stop 'catchem_emis_bind_imports failed on the valid import state'
    if (.not. cc_wrap%ext_emis%categories(anthro_idx)%from_import) error stop 'anthro is not import-fed after binding'
    print *, 'PASS: emission import bound for every anthro field'
-   call catchem_emis_copy_imports(cc_wrap%ext_emis%categories(anthro_idx), nz, rc)
-   if (rc /= CC_SUCCESS) error stop 'catchem_emis_copy_imports failed'
-   ino = cc_wrap%ext_emis%categories(anthro_idx)%find_field('NO')
-   if (ino <= 0) error stop 'anthro/NO is not a field of the anthro category'
-   if (any(shape(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data) /= (/nx, ny, nz, 1/))) &
-      error stop 'emission_data of an import-fed category is not (nx, ny, nz, 1)'
-   if (.not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data(1, 1, 1, 1), 2.0e-10_fp)) &
-      error stop 'emission_data(1,1,1,1) is not level 1 of the import'
-   if (.not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data(1, 1, 2, 1), 0.0_fp)) &
-      error stop 'emission_data above level 1 is not zero for a 2-D category'
-   print *, 'PASS: emission import copied into emission_data (level 1 of the import, zero above, shape nx x ny x nz x 1)'
+   ! An import-fed field is read in place: it holds no copy, and import_cols is the import's own memory as
+   ! columns by levels (a value written through the ESMF pointer is seen through import_cols).
+   if (allocated(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%emission_data)) &
+      error stop 'an import-fed field allocated emission_data (a copy of the import)'
+   if (.not. associated(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%import_cols)) &
+      error stop 'an import-fed field has no import_cols'
+   if (any(shape(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%import_cols) /= (/nx*ny, nz/))) &
+      error stop 'import_cols of an import-fed field is not (nx*ny, nz)'
+   fptr3(lbound(fptr3, 1), lbound(fptr3, 2), lbound(fptr3, 3) + 1) = 3.0e-10_ESMF_KIND_R8
+   if (.not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%import_cols(1, 1), 2.0e-10_ESMF_KIND_R8) .or. &
+      .not. exact_equal(cc_wrap%ext_emis%categories(anthro_idx)%fields(ino)%import_cols(1, 2), 3.0e-10_ESMF_KIND_R8)) &
+      error stop 'import_cols is not the memory of the import'
+   fptr3 = 2.0e-10_ESMF_KIND_R8
+   print *, 'PASS: emission import read in place (no emission_data, import_cols is the import as nx*ny x nz)'
 
    ! 4. Drive the production transform — the exact ursa run-phase path
    call ESMF_TimeSet(currTime, yy=2021, mm=3, dd=22, h=6, rc=rc)

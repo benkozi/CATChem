@@ -420,6 +420,12 @@ add_fortran_test(test_Constants)
 # 12Z knots + daily_hold) against hand-computed reference weights.
 add_fortran_test(test_emis_time_weight)
 
+# The drivers' shared emission step (drivers/shared/catchem_emis_apply_mod):
+# one-level and all-level fields, the units, the vertical distributions, the
+# biomass-burning diurnal cycle and limiter, and what it refuses, all from
+# plain arrays with hand-computed references.
+add_fortran_test(test_emis_apply)
+
 # High-level API init-sequence test — mirrors the NUOPC cap's usage of
 # CATChem_Model (facade construction, met binding, timestep)
 if(TARGET CATChem)

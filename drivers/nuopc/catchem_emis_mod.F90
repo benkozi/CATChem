@@ -31,18 +31,19 @@
 
 module catchem_nuopc_emis_mod
 
-   use iso_c_binding, only: c_ptr, c_char, c_int, c_double, c_null_char, c_associated, c_f_pointer
+   use iso_c_binding, only: c_ptr, c_char, c_int, c_double, c_null_char, c_associated, c_f_pointer, c_loc
    use ESMF
    use NUOPC
    use aqmio
    use netcdf
    use catchem_regrid_mod, only: RegridCache, catchem_regrid_field, catchem_regrid_cleanup
-   use catchem_bridge_precision, only: fp, is_exact_zero
+   use catchem_bridge_precision, only: fp
    use catchem_bridge_error, only: CC_SUCCESS, CC_FAILURE
    use catchem_emis_time, only: catchem_emis_doy_fraction, catchem_emis_time_weight, &
       catchem_emis_file_time_bracket, catchem_emis_dt_weight, CATCHEM_EMIS_NO_KEY
    use catchem_nuopc_emis_data_mod, only: ExtEmisDataType, ExtEmisCategoryType, ExtEmisFieldType
-   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+   use catchem_emis_apply_mod, only: ek => catchem_emis_kind, catchem_emis_rule_t, catchem_emis_target_t, &
+      catchem_emis_apply_field
 
    implicit none
    private
@@ -52,26 +53,15 @@ module catchem_nuopc_emis_mod
    public :: catchem_emis_update
    public :: catchem_emis_bind_import
    public :: catchem_emis_finish_binding
-   public :: catchem_emis_copy_imports
    public :: catchem_emis_read  ! the file-path reader of one category (source: file); tests drive it directly
    public :: catchem_emis_finalize
    public :: catchem_emis_write_diagnostics
    public :: catchem_map_points_to_grid
 
-   real(c_double), parameter :: g0 = 9.80665_c_double
-   real(c_double), parameter :: AIRMW = 28.9644_c_double
-   real(c_double), parameter :: AVO = 6.02214076e23_c_double
-
    !> \brief Parameters for emission handling
    integer, parameter :: EMIS_MAXSTR = 256
    integer, parameter :: EMIS_MAXFIELDS = 100
    real(fp), parameter :: EMIS_MISSING = -999.0_fp
-
-   real(fp), parameter :: EMIS_ACCEPT = 1.e+15_fp ! Same as MAPL library "undefval"
-   ! Observed ocean surface DMS rarely exceeds ~100 nmol/L; this rejects
-   ! unmasked land/fill-value contamination smeared into coastal cells by
-   ! conservative regridding, which otherwise feeds DMSemission unguarded.
-   real(fp), parameter :: DMS_OCEAN_NMOLL_MAX = 1.e+3_fp
 
    !> Handle of the emission driver's own Mie optics-table context, created
    !! from the top-level "mie:" config section in catchem_emis_init and
@@ -566,15 +556,9 @@ contains
 
          if (ext_emis_data%categories(i)%from_import) then
             ! Every field of this category is a connected NUOPC import: the provider (CECE) regridded and
-            ! time-interpolated the slice already, so copy it in place of the period-key/read/blend machinery.
-            call catchem_emis_copy_imports(ext_emis_data%categories(i), nlev, localrc)
-            if (localrc /= CC_SUCCESS) then
-               write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to copy NUOPC imports for category: ', &
-                  trim(ext_emis_data%categories(i)%category_name)
-               call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
-               rc = CC_FAILURE
-               return
-            end if
+            ! time-interpolated the slice already, so there is no period key, no read and no blend, and no
+            ! copy either: catchem_emis_apply reads the provider's memory in place.
+            continue
          else if (trim(ext_emis_data%source) == 'nuopc_import') then
             ! catchem_emis_finish_binding guarantees every active category is import-fed; never fall back to a file.
             write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: category is not import-fed under source nuopc_import: ', &
@@ -675,7 +659,8 @@ contains
 
          end if ! from_import
 
-         call catchem_emis_apply(ext_emis_data%categories(i), ext_emis_data%global_scale, core_ptr, dt, current_time, localrc)
+         call catchem_emis_apply(ext_emis_data%categories(i), ext_emis_data%global_scale, core_ptr, dt, current_time, nlev, &
+            localrc)
          if (localrc /= CC_SUCCESS) then
             write(msg, '(A,A,A)') trim(pName), ': FATAL ERROR: Failed to apply emissions for category: ', &
                trim(ext_emis_data%categories(i)%category_name)
@@ -692,10 +677,12 @@ contains
 
    !> \brief Bind a connected NUOPC import to one gridded emission field
    !!
-   !! The pointer is the provider's own allocation (NUOPC reference sharing), nx x ny x nlev on the model
-   !! grid with level 1 at the surface; catchem_emis_copy_imports reads it every step in place of the file
-   !! readers. An inactive or unconfigured category is not an error (bound stays .false.); a point category,
-   !! a field that is not in the category's emission map, or an extent other than nx x ny x nlev is.
+   !! The pointer is the provider's own allocation (NUOPC reference sharing) on the model grid with level 1
+   !! at the surface: nx x ny x nlev, or nx x ny x 1 for a surface flux. catchem_emis_apply reads it in place
+   !! every step, as columns by levels (import_cols), instead of the file readers; nothing is copied. An
+   !! inactive or unconfigured category is not an error (bound stays .false.); a point category, a field
+   !! that is not in the category's emission map, an extent other than nx x ny with one level or nlev, or
+   !! memory that is not contiguous is.
    subroutine catchem_emis_bind_import(ext_emis_data, category_name, field_name, standard_name, fptr, nx, ny, nlev, bound, rc)
       type(ExtEmisDataType), intent(inout), target :: ext_emis_data
       character(len=*), intent(in) :: category_name  !< Category of the mapping path extemis/<category>/<variable>
@@ -707,7 +694,7 @@ contains
       integer, intent(out) :: rc
 
       type(ExtEmisCategoryType), pointer :: category
-      integer :: icat, i, ifield, localrc
+      integer :: icat, i, ifield, localrc, nl
       character(len=EMIS_MAXSTR) :: msg
       character(len=*), parameter :: pName = 'catchem_emis_bind_import'
 
@@ -754,15 +741,40 @@ contains
          rc = CC_FAILURE
          return
       end if
-      if (size(fptr, 1) /= nx .or. size(fptr, 2) /= ny .or. size(fptr, 3) /= nlev) then
+      nl = size(fptr, 3)
+      if (size(fptr, 1) /= nx .or. size(fptr, 2) /= ny .or. (nl /= nlev .and. nl /= 1)) then
          write(msg, '(A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'CATChem: emission import ', trim(standard_name), ' has ', &
-            size(fptr, 3), ' levels on ', size(fptr, 1), 'x', size(fptr, 2), ', expected ', nlev, ' on ', nx, 'x', ny
+            nl, ' levels on ', size(fptr, 1), 'x', size(fptr, 2), ', expected 1 or ', nlev, ' on ', nx, 'x', ny
          call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
          rc = CC_FAILURE
          return
       end if
+      if (.not. is_contiguous(fptr)) then
+         call ESMF_LogWrite('CATChem: emission import '//trim(standard_name)// &
+            ' is not contiguous in memory, so it cannot be read in place', ESMF_LOGMSG_ERROR, rc=localrc)
+         rc = CC_FAILURE
+         return
+      end if
       category%fields(ifield)%import_data => fptr
+      ! The same memory as columns by levels, which is how the shared emission step reads it.
+      nullify(category%fields(ifield)%import_cols)
+      if (size(fptr) > 0) call c_f_pointer(c_loc(fptr(lbound(fptr, 1), lbound(fptr, 2), lbound(fptr, 3))), &
+         category%fields(ifield)%import_cols, [nx * ny, nl])
+      ! The field's surface is level 1, or the last level of a 3-D category that arrives top down.
+      category%fields(ifield)%import_surface_level = 1
+      if (.not. category%is_2d .and. category%reverse_vertical) category%fields(ifield)%import_surface_level = nl
+      category%fields(ifield)%nx = nx
+      category%fields(ifield)%ny = ny
+      category%fields(ifield)%nz = nl
+      category%fields(ifield)%is_2d = category%is_2d .or. nl == 1
+      category%fields(ifield)%is_loaded = .true.
       category%fields(ifield)%from_import = .true.
+      ! An import-fed field keeps no copy: release what the file path's initialization allocated (the
+      ! model's levels for every field). finish_binding refuses a category that is only partly bound.
+      if (allocated(category%fields(ifield)%emission_data)) deallocate(category%fields(ifield)%emission_data)
+      if (allocated(category%fields(ifield)%emission_data_model)) deallocate(category%fields(ifield)%emission_data_model)
+      if (allocated(category%fields(ifield)%interp_data_t1)) deallocate(category%fields(ifield)%interp_data_t1)
+      if (allocated(category%fields(ifield)%interp_data_t2)) deallocate(category%fields(ifield)%interp_data_t2)
       bound = .true.
       call ESMF_LogWrite('CATChem: bound emission import '//trim(standard_name)//' to '//trim(category_name)// &
          '/'//trim(field_name), ESMF_LOGMSG_INFO, rc=localrc)
@@ -819,56 +831,6 @@ contains
             line=__LINE__, file=__FILE__, rcToReturn=rc)) return
       end do
    end subroutine catchem_emis_finish_binding
-
-   !> \brief Copy the current slice of every bound import into the category's emission_data
-   !!
-   !! Keeps the shape contract of the file readers, (nx, ny, nlev, 1) for every field (the reader resizes 3-D
-   !! fields only, extemifield_init allocates the model levels): a 2-D category takes the import's level 1 and
-   !! zero above it, a 3-D one every level, flipped when the category sets reverse_vertical. Called every step;
-   !! the provider's time interpolation makes the period keys and the blend unnecessary.
-   subroutine catchem_emis_copy_imports(category, nlev, rc)
-      type(ExtEmisCategoryType), intent(inout) :: category
-      integer, intent(in) :: nlev
-      integer, intent(out) :: rc
-
-      integer :: ifield, nx, ny, nz_field, localrc
-      character(len=EMIS_MAXSTR) :: msg
-      character(len=*), parameter :: pName = 'catchem_emis_copy_imports'
-
-      rc = CC_SUCCESS
-      do ifield = 1, category%n_fields
-         if (.not. category%fields(ifield)%from_import .or. .not. associated(category%fields(ifield)%import_data)) then
-            write(msg, '(A,A,A,A,A)') trim(pName), ': field ', trim(category%fields(ifield)%field_name), ' of category ', &
-               trim(category%category_name)//' has no bound import'
-            call ESMF_LogWrite(msg, ESMF_LOGMSG_ERROR, rc=localrc)
-            rc = CC_FAILURE
-            return
-         end if
-         nx = size(category%fields(ifield)%import_data, 1)
-         ny = size(category%fields(ifield)%import_data, 2)
-         nz_field = nlev
-         if (allocated(category%fields(ifield)%emission_data)) then
-            if (size(category%fields(ifield)%emission_data, 1) /= nx .or. &
-               size(category%fields(ifield)%emission_data, 2) /= ny .or. &
-               size(category%fields(ifield)%emission_data, 3) /= nz_field .or. &
-               size(category%fields(ifield)%emission_data, 4) /= 1) deallocate(category%fields(ifield)%emission_data)
-         end if
-         if (.not. allocated(category%fields(ifield)%emission_data)) allocate(category%fields(ifield)%emission_data(nx, ny, nz_field, 1))
-         if (category%is_2d) then
-            category%fields(ifield)%emission_data(:,:,:,1) = 0.0_fp
-            category%fields(ifield)%emission_data(:,:,1,1) = real(category%fields(ifield)%import_data(:,:,1), fp)
-         else if (category%reverse_vertical) then
-            category%fields(ifield)%emission_data(:,:,:,1) = real(category%fields(ifield)%import_data(:,:,nlev:1:-1), fp)
-         else
-            category%fields(ifield)%emission_data(:,:,:,1) = real(category%fields(ifield)%import_data(:,:,1:nlev), fp)
-         end if
-         category%fields(ifield)%nx = nx
-         category%fields(ifield)%ny = ny
-         category%fields(ifield)%nz = nz_field
-         category%fields(ifield)%is_2d = category%is_2d
-         category%fields(ifield)%is_loaded = .true.
-      end do
-   end subroutine catchem_emis_copy_imports
 
    !> Inspect the source variables rather than assuming that every field in a
    !! category has the category-level rank.  AQMIO files commonly combine
@@ -1544,258 +1506,35 @@ contains
 
    end subroutine catchem_emis_read_regrid
 
-   !> \brief Distribute 2D surface emissions vertically based on specified method
+   !> \brief The biomass-burning limiter the cap hands to the shared emission step
    !!
-   !! Based on GOCART2G SulfateDistributeEmissions and distribute_aviation_emissions.
-   !! Supports four methods:
-   !! - P100: Distribute uniformly from surface to 100m altitude
-   !! - P500: Distribute uniformly from 100m to 500m altitude
-   !! - Ppbl: Distribute uniformly from surface to PBL height (min 100m)
-   !! - aviation: Distribute using hardcoded aviation layers
-   !!   [0.0, 100.0, 9000.0, 10000.0] m covering LTO/CDS/CRS ranges
-   !! - aviation_lto: LTO only (0 - 100m)
-   !! - aviation_cds: CDS only (100 - 9000m)
-   !! - aviation_crs: CRS only (9000 - 10000m)
+   !! Prevents unrealistically high aerosol optical thickness from biomass burning emissions: the core
+   !! computes the extinction AOT the emission would produce from the cap's Mie optics tables and returns a
+   !! factor per column (GOCART2G CAEmission pattern). The interface is catchem_emis_bb_factor_i; the flux and
+   !! the humidity arrive as columns by levels, the layout the core reads, so nothing is repacked.
    !!
-   !! Uses pressure-based vertical fractions following the GOCART2G approach:
-   !! compute pressure at target altitudes by walking from surface upward,
-   !! then assign layer fractions proportional to the pressure overlap
-   !! with the target range.
-   !!
-   !! UFS/FV3 convention: k=1 = surface, k=nz = top of atmosphere.
-   !! Loops walk from k=1 (surface) to k=nz (top) for altitude calculations.
-   !!
-   !! \param[inout] emission_flux 3D emission flux array (nx,ny,nz); surface data in k=1
-   !! \param[in] met_state Meteorological state (DELP, AIRDEN, PBLH)
-   !! \param[in] vertical_dist Distribution method name
-   !! \param[in] nx,ny,nz Grid dimensions
-   subroutine distribute_emissions_vertical(emission_flux, delp, airden, pblh, vertical_dist, nx, ny, nz)
+   !! \param[in]  n_columns, n_levels  Extents
+   !! \param[in]  flux          Emission flux after vertical distribution [kg/m2/s]
+   !! \param[in]  rh            Relative humidity
+   !! \param[in]  mie_name      Optics class of the target species
+   !! \param[in]  scale_factor  Species-specific scale factor from the mapping
+   !! \param[in]  dt            Time step [s]
+   !! \param[out] factor        Scaling factor [0..1] per column; 1 when the limiter is not available
+   !! \param[out] rc            CC_FAILURE when no optics tables are loaded or the core refuses
+   subroutine compute_bb_emission_factor(n_columns, n_levels, flux, rh, mie_name, scale_factor, dt, factor, rc)
       implicit none
 
-      real(fp), intent(inout) :: emission_flux(:,:,:)
-      real(fp), intent(in) :: delp(:,:,:)
-      real(fp), intent(in) :: airden(:,:,:)
-      real(fp), intent(in) :: pblh(:,:)
-      character(len=*), intent(in) :: vertical_dist
-      integer, intent(in) :: nx, ny, nz
-
-      ! Local variables
-      integer :: i, j, k
-      real(fp) :: ps, p0, p1, z0_col, z1_col, dz, deltaz, deltap
-      real(fp) :: p100, p500, pPBL, p9000, p10000, zpbl
-      logical :: found100, found500, foundPBL, found9000, found10000
-      real(fp) :: f_dist, emis_sfc
-      real(fp) :: p_top, p_bot  ! pressure range for distribution
-
-      ! Hardcoded aviation emission layers [m] following GOCART2G convention:
-      !   aviation_layers = [LTO_bot, LTO_top/CDS_bot, CDS_top/CRS_bot, CRS_top]
-      !   LTO (Landing/Take-Off):     0 -   100 m
-      !   CDS (Climb/Descent):      100 -  9000 m
-      !   CRS (Cruise):            9000 - 10000 m
-      ! Only the CDS/CRS tops are needed numerically; the LTO bounds (0-100 m)
-      ! are the p100 level computed below.
-      real(fp), parameter :: AVN_CDS_TOP =  9.0e3_fp
-      real(fp), parameter :: AVN_CRS_TOP = 10.0e3_fp
-
-      ! UFS/FV3 convention: k=1 = surface, k=nz = top of atmosphere
-      ! Return immediately if no distribution needed
-      select case (trim(vertical_dist))
-       case ('none', 'NONE', 'None', '')
-         return
-       case ('P100', 'p100', 'P500', 'p500', 'Ppbl', 'ppbl', 'PBL', 'pbl', &
-          'aviation', 'AVIATION', &
-          'aviation_lto', 'AVIATION_LTO', &
-          'aviation_cds', 'AVIATION_CDS', &
-          'aviation_crs', 'AVIATION_CRS')
-         ! proceed
-       case default
-         call ESMF_LogWrite('distribute_emissions_vertical: Unrecognized vertical_dist option: '// &
-            trim(vertical_dist)//'; skipping vertical distribution', &
-            ESMF_LOGMSG_WARNING)
-         return
-      end select
-
-      do j = 1, ny
-         do i = 1, nx
-            ! Save surface emission value (2D data is stored in k=1 slot)
-            emis_sfc = emission_flux(i, j, 1)
-            if (is_exact_zero(emis_sfc)) cycle
-
-            ! Compute surface pressure by summing all layer thicknesses
-            ps = 0.0_fp
-            do k = 1, nz
-               ps = ps + delp(i, j, k)
-            end do
-
-            ! Find pressure at target altitudes by walking from surface (k=1) upward (k=nz)
-            p0 = ps
-            z0_col = 0.0_fp
-            p100   = 0.0_fp;  found100   = .false.
-            p500   = 0.0_fp;  found500   = .false.
-            pPBL   = 0.0_fp;  foundPBL   = .false.
-            p9000  = 0.0_fp;  found9000  = .false.
-            p10000 = 0.0_fp;  found10000 = .false.
-
-            do k = 1, nz
-               p1 = p0 - delp(i, j, k)
-               dz = delp(i, j, k) / (airden(i, j, k) * g0)
-               z1_col = z0_col + dz
-
-               if (.not. found100 .and. z0_col < 100.0_fp .and. z1_col >= 100.0_fp) then
-                  deltaz = z1_col - 100.0_fp
-                  deltap = deltaz * airden(i, j, k) * g0
-                  p100 = p1 + deltap
-                  found100 = .true.
-               end if
-
-               if (.not. found500 .and. z0_col < 500.0_fp .and. z1_col >= 500.0_fp) then
-                  deltaz = z1_col - 500.0_fp
-                  deltap = deltaz * airden(i, j, k) * g0
-                  p500 = p1 + deltap
-                  found500 = .true.
-               end if
-
-               zpbl = max(pblh(i, j), 100.0_fp)
-               if (.not. foundPBL .and. z0_col < zpbl .and. z1_col >= zpbl) then
-                  deltaz = z1_col - zpbl
-                  deltap = deltaz * airden(i, j, k) * g0
-                  pPBL = p1 + deltap
-                  foundPBL = .true.
-               end if
-
-               if (.not. found9000 .and. z0_col < AVN_CDS_TOP .and. z1_col >= AVN_CDS_TOP) then
-                  deltaz = z1_col - AVN_CDS_TOP
-                  deltap = deltaz * airden(i, j, k) * g0
-                  p9000 = p1 + deltap
-                  found9000 = .true.
-               end if
-
-               if (.not. found10000 .and. z0_col < AVN_CRS_TOP .and. z1_col >= AVN_CRS_TOP) then
-                  deltaz = z1_col - AVN_CRS_TOP
-                  deltap = deltaz * airden(i, j, k) * g0
-                  p10000 = p1 + deltap
-                  found10000 = .true.
-               end if
-
-               p0 = p1
-               z0_col = z1_col
-            end do
-
-            ! Fallback: if target height was never reached, use top-of-atmosphere pressure
-            if (.not. found100)   p100   = p0
-            if (.not. found500)   p500   = p0
-            if (.not. foundPBL)   pPBL   = p0
-            if (.not. found9000)  p9000  = p0
-            if (.not. found10000) p10000 = p0
-
-            ! Determine pressure range for this distribution type
-            ! p_bot = higher pressure (lower altitude), p_top = lower pressure (higher altitude)
-            select case (trim(vertical_dist))
-             case ('P100', 'p100')
-               ! Surface to 100m
-               p_bot = ps
-               p_top = p100
-             case ('P500', 'p500')
-               ! 100m to 500m
-               p_bot = p100
-               p_top = p500
-             case ('Ppbl', 'ppbl', 'PBL', 'pbl')
-               ! Surface to PBL height
-               p_bot = ps
-               p_top = pPBL
-             case ('aviation', 'AVIATION')
-               ! Full aviation range: surface to CRS top (0 - 10000 m)
-               ! Covers LTO (0-100m) + CDS (100-9000m) + CRS (9000-10000m)
-               p_bot = ps
-               p_top = p10000
-             case ('aviation_lto', 'AVIATION_LTO')
-               ! LTO only: surface to 100m
-               p_bot = ps
-               p_top = p100
-             case ('aviation_cds', 'AVIATION_CDS')
-               ! CDS only: 100m to 9000m
-               p_bot = p100
-               p_top = p9000
-             case ('aviation_crs', 'AVIATION_CRS')
-               ! CRS only: 9000m to 10000m
-               p_bot = p9000
-               p_top = p10000
-             case default
-               cycle
-            end select
-
-            ! Guard against zero or negative pressure range
-            if (p_bot - p_top <= 0.0_fp) cycle
-
-            ! Zero out all levels, then distribute using pressure fractions
-            ! Walk from surface (k=1) to top (k=nz)
-            emission_flux(i, j, :) = 0.0_fp
-
-            p0 = ps
-            do k = 1, nz
-               p1 = p0 - delp(i, j, k)
-
-               ! Compute fractional overlap of this model layer with the target pressure range
-               ! p0 = pressure at layer bottom (higher pressure, lower altitude)
-               ! p1 = pressure at layer top (lower pressure, higher altitude)
-               f_dist = 0.0_fp
-
-               if (p0 <= p_bot .and. p1 >= p_top) then
-                  ! Layer fully within target range
-                  f_dist = delp(i, j, k) / (p_bot - p_top)
-               else if (p0 > p_bot .and. p1 >= p_top .and. p1 < p_bot) then
-                  ! Layer straddles bottom boundary (extends below target)
-                  f_dist = (p_bot - max(p1, p_top)) / (p_bot - p_top)
-               else if (p0 <= p_bot .and. p0 > p_top .and. p1 < p_top) then
-                  ! Layer straddles top boundary (extends above target)
-                  f_dist = (min(p0, p_bot) - p_top) / (p_bot - p_top)
-               else if (p0 > p_bot .and. p1 < p_top) then
-                  ! Layer fully encompasses the target range
-                  f_dist = 1.0_fp
-               end if
-               ! Otherwise: layer entirely outside range, f_dist = 0
-
-               emission_flux(i, j, k) = emis_sfc * f_dist
-
-               p0 = p1
-            end do
-
-         end do
-      end do
-
-   end subroutine distribute_emissions_vertical
-
-   !> \brief Compute biomass burning emission scaling factor using Mie data
-   !!
-   !! Prevents unrealistically high aerosol optical thickness from biomass
-   !! burning emissions by computing the extinction AOT that the emission
-   !! would produce and scaling down if it exceeds max_bb_exttau (30.0).
-   !! Follows GOCART2G CAEmission pattern.
-   !!
-   !! Placeholder: the Mie-based AOT check is not implemented yet, so the
-   !! factor is 1 everywhere. The inputs are carried so the intended
-   !! interface is visible at the call site.
-   !!
-   !! \param[in]  emission_flux  3D emission flux after vertical distribution [kg/m2/s]
-   !! \param[in]  scale_factor   Species-specific scale factor from mapping
-   !! \param[in]  dt             Time step [s]
-   !! \param[out] f_bb           2D scaling factor [0..1] per column
-   !! \param[out] rc             Return code
-   subroutine compute_bb_emission_factor(emission_flux, rh, mie_name, scale_factor, dt, &
-      f_bb, rc)
-      implicit none
-
-      real(fp), intent(in)    :: emission_flux(:,:,:)
-      real(c_double), intent(in) :: rh(:,:,:)
+      integer, intent(in) :: n_columns, n_levels
+      real(ek), intent(in) :: flux(n_columns, n_levels)
+      real(ek), intent(in) :: rh(n_columns, n_levels)
       character(len=*), intent(in) :: mie_name
-      real(fp), intent(in)    :: scale_factor
-      real(fp), intent(in)    :: dt
-      real(fp), intent(out)   :: f_bb(:,:)
-      integer, intent(out)    :: rc
-      real(c_double), allocatable :: flux_columns(:,:), rh_columns(:,:), factors(:)
+      real(ek), intent(in) :: scale_factor
+      real(ek), intent(in) :: dt
+      real(ek), intent(out) :: factor(n_columns)
+      integer, intent(out) :: rc
       character(kind=c_char) :: mie_name_c(64)
       integer(c_int) :: limiter_rc
-      integer :: nx, ny, nz, i, j, k, column
+      integer :: i
 
       interface
          subroutine run_emission_mie_factor(mie_handle, n_columns, n_levels, mie_name_c, flux, rh, &
@@ -1811,200 +1550,43 @@ contains
          end subroutine run_emission_mie_factor
       end interface
 
-      nx = size(emission_flux,1); ny = size(emission_flux,2); nz = size(emission_flux,3)
-      f_bb = 1.0_fp
+      factor = 1.0_ek
       if (emis_mie_handle == 0_c_int) then
          ! No optics tables loaded (mie: section absent or init failed); the
-         ! caller retains the emissions with factor=1 and logs a warning.
+         ! shared step retains the emissions and returns a warning.
          rc = CC_FAILURE
          return
       end if
-      allocate(flux_columns(nx*ny,nz), rh_columns(nx*ny,nz), factors(nx*ny))
-      column = 0
-      do j = 1, ny
-         do i = 1, nx
-            column = column + 1
-            do k = 1, nz
-               flux_columns(column,k) = real(emission_flux(i,j,k), c_double)
-               rh_columns(column,k) = rh(i,j,k)
-            end do
-         end do
-      end do
       mie_name_c = c_null_char
       do i = 1, min(len_trim(mie_name), 63)
          mie_name_c(i) = mie_name(i:i)
       end do
-      call run_emission_mie_factor(emis_mie_handle, int(nx*ny,c_int), int(nz,c_int), mie_name_c, &
-         flux_columns, rh_columns, real(scale_factor,c_double), real(dt,c_double), factors, limiter_rc)
-      f_bb = 1.0_fp
+      call run_emission_mie_factor(emis_mie_handle, int(n_columns,c_int), int(n_levels,c_int), mie_name_c, &
+         flux, rh, scale_factor, dt, factor, limiter_rc)
       if (limiter_rc == 0_c_int) then
-         column = 0
-         do j = 1, ny
-            do i = 1, nx
-               column = column + 1
-               f_bb(i,j) = real(factors(column), fp)
-            end do
-         end do
          rc = CC_SUCCESS
       else
+         factor = 1.0_ek
          rc = CC_FAILURE
       end if
-      deallocate(flux_columns, rh_columns, factors)
    end subroutine compute_bb_emission_factor
 
-   !> \brief Apply diurnal cycle to biomass burning emissions
+   !> \brief Apply one category's emissions to the chemical state
    !!
-   !! Ported from GOCART2G Chem_BiomassDiurnal. Modulates daily-mean fire
-   !! emissions using a GOES-12 derived diurnal profile (2003-2007).
-   !! - NonBoreal (lat < 30): strong afternoon peak (~2x), near-zero at night
-   !! - Boreal (lat >= 50): flat cycle (effectively 1.0)
-   !! - Transition (30-50): linear blend
-   !! Normalization ensures daily total emission is preserved.
+   !! The glue between the cap and the drivers' shared emission step (catchem_emis_apply_mod): the
+   !! meteorology and the tracer buffer come from the core's state manager as plain arrays, each field's
+   !! species map from the emission configuration, and the field itself is read in place. An import-fed field
+   !! is the provider's own memory (import_cols: no copy, one level or the model's levels); a file-fed field
+   !! is emission_data, as the readers left it.
    !!
-   !! \param[inout] emission_2d  2D surface emission field [kg/m2/s], modified in place
-   !! \param[in]    lons         2D longitude array [degrees]
-   !! \param[in]    lats         2D latitude array [degrees]
-   !! \param[in]    current_time ESMF_Time for current model time
-   !! \param[in]    dt           Model timestep in seconds; the normalization
-   !!                            stride is ndt = max(1, nint(dt/DT_DIURNAL)),
-   !!                            following GOCART Chem_BiomassDiurnal
-   !! \param[in]    nx, ny       Grid dimensions
-   !! \param[out]   rc           Return code
-   subroutine apply_biomass_diurnal(emission_2d, lons, lats, current_time, dt, nx, ny, rc)
-      implicit none
-
-      real(fp), intent(inout) :: emission_2d(:,:)
-      real(fp), intent(in)    :: lons(:,:)
-      real(fp), intent(in)    :: lats(:,:)
-      type(ESMF_Time), intent(in) :: current_time
-      real(fp), intent(in)    :: dt  !< Model timestep in seconds
-      integer, intent(in)     :: nx, ny
-      integer, intent(out)    :: rc
-
-      ! Parameters: N=240 time bins per day, DT=360 seconds
-      integer, parameter :: N = 240
-      real(fp), parameter :: DT_DIURNAL = 86400.0_fp / N
-
-      ! Boreal: flat diurnal cycle (no modulation for lat >= 50)
-      real(fp), parameter :: Boreal(N) = 1.0_fp
-
-      ! NonBoreal: GOES-12 derived diurnal profile (2003-2007)
-      real(fp), parameter :: NonBoreal(N) = (/ &
-         0.0121_fp, 0.0150_fp, 0.0172_fp, 0.0185_fp, 0.0189_fp, 0.0184_fp, &
-         0.0174_fp, 0.0162_fp, 0.0151_fp, 0.0141_fp, 0.0133_fp, 0.0126_fp, &
-         0.0121_fp, 0.0117_fp, 0.0115_fp, 0.0114_fp, 0.0114_fp, 0.0116_fp, &
-         0.0120_fp, 0.0126_fp, 0.0133_fp, 0.0142_fp, 0.0151_fp, 0.0159_fp, &
-         0.0167_fp, 0.0174_fp, 0.0180_fp, 0.0184_fp, 0.0187_fp, 0.0189_fp, &
-         0.0190_fp, 0.0190_fp, 0.0191_fp, 0.0192_fp, 0.0192_fp, 0.0193_fp, &
-         0.0194_fp, 0.0194_fp, 0.0193_fp, 0.0192_fp, 0.0190_fp, 0.0187_fp, &
-         0.0185_fp, 0.0182_fp, 0.0180_fp, 0.0178_fp, 0.0177_fp, 0.0176_fp, &
-         0.0174_fp, 0.0172_fp, 0.0169_fp, 0.0166_fp, 0.0162_fp, 0.0158_fp, &
-         0.0153_fp, 0.0149_fp, 0.0144_fp, 0.0138_fp, 0.0132_fp, 0.0126_fp, &
-         0.0118_fp, 0.0109_fp, 0.0101_fp, 0.0092_fp, 0.0085_fp, 0.0081_fp, &
-         0.0080_fp, 0.0083_fp, 0.0091_fp, 0.0102_fp, 0.0117_fp, 0.0135_fp, &
-         0.0157_fp, 0.0182_fp, 0.0210_fp, 0.0240_fp, 0.0273_fp, 0.0308_fp, &
-         0.0345_fp, 0.0387_fp, 0.0432_fp, 0.0483_fp, 0.0540_fp, 0.0606_fp, &
-         0.0683_fp, 0.0775_fp, 0.0886_fp, 0.1022_fp, 0.1188_fp, 0.1388_fp, &
-         0.1625_fp, 0.1905_fp, 0.2229_fp, 0.2602_fp, 0.3025_fp, 0.3500_fp, &
-         0.4031_fp, 0.4623_fp, 0.5283_fp, 0.6016_fp, 0.6824_fp, 0.7705_fp, &
-         0.8650_fp, 0.9646_fp, 1.0676_fp, 1.1713_fp, 1.2722_fp, 1.3662_fp, &
-         1.4491_fp, 1.5174_fp, 1.5685_fp, 1.6014_fp, 1.6173_fp, 1.6200_fp, &
-         1.6150_fp, 1.6082_fp, 1.6040_fp, 1.6058_fp, 1.6157_fp, 1.6353_fp, &
-         1.6651_fp, 1.7045_fp, 1.7513_fp, 1.8024_fp, 1.8541_fp, 1.9022_fp, &
-         1.9429_fp, 1.9738_fp, 1.9947_fp, 2.0072_fp, 2.0132_fp, 2.0141_fp, &
-         2.0096_fp, 1.9994_fp, 1.9829_fp, 1.9604_fp, 1.9321_fp, 1.8977_fp, &
-         1.8562_fp, 1.8052_fp, 1.7419_fp, 1.6646_fp, 1.5738_fp, 1.4734_fp, &
-         1.3693_fp, 1.2676_fp, 1.1724_fp, 1.0851_fp, 1.0052_fp, 0.9317_fp, &
-         0.8637_fp, 0.8004_fp, 0.7414_fp, 0.6862_fp, 0.6348_fp, 0.5871_fp, &
-         0.5434_fp, 0.5037_fp, 0.4682_fp, 0.4368_fp, 0.4097_fp, 0.3864_fp, &
-         0.3667_fp, 0.3499_fp, 0.3355_fp, 0.3231_fp, 0.3123_fp, 0.3029_fp, &
-         0.2944_fp, 0.2862_fp, 0.2773_fp, 0.2670_fp, 0.2547_fp, 0.2402_fp, &
-         0.2238_fp, 0.2061_fp, 0.1882_fp, 0.1712_fp, 0.1562_fp, 0.1434_fp, &
-         0.1332_fp, 0.1251_fp, 0.1189_fp, 0.1141_fp, 0.1103_fp, 0.1071_fp, &
-         0.1043_fp, 0.1018_fp, 0.0996_fp, 0.0979_fp, 0.0968_fp, 0.0964_fp, &
-         0.0966_fp, 0.0970_fp, 0.0973_fp, 0.0970_fp, 0.0959_fp, 0.0938_fp, &
-         0.0909_fp, 0.0873_fp, 0.0831_fp, 0.0784_fp, 0.0732_fp, 0.0676_fp, &
-         0.0618_fp, 0.0565_fp, 0.0521_fp, 0.0491_fp, 0.0475_fp, 0.0473_fp, &
-         0.0480_fp, 0.0492_fp, 0.0504_fp, 0.0514_fp, 0.0519_fp, 0.0521_fp, &
-         0.0520_fp, 0.0517_fp, 0.0513_fp, 0.0510_fp, 0.0507_fp, 0.0507_fp, &
-         0.0508_fp, 0.0512_fp, 0.0515_fp, 0.0518_fp, 0.0519_fp, 0.0518_fp, &
-         0.0513_fp, 0.0506_fp, 0.0496_fp, 0.0482_fp, 0.0465_fp, 0.0443_fp, &
-         0.0418_fp, 0.0387_fp, 0.0351_fp, 0.0310_fp, 0.0263_fp, 0.0214_fp /)
-
-      ! Local variables
-      integer :: i, j, k, localrc, hh, mm, ss, ndt, NN, kk
-      real(fp) :: secs, secs_local, aBoreal, aNonBoreal, alpha
-      real(fp) :: fBoreal, fNonBoreal
-      integer :: nhms
-
-      rc = CC_SUCCESS
-
-      ! Get HHMMSS from current ESMF time
-      call ESMF_TimeGet(current_time, h=hh, m=mm, s=ss, rc=localrc)
-      if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
-         line=__LINE__, file=__FILE__, rcToReturn=rc)) return
-
-      nhms = hh * 10000 + mm * 100 + ss
-
-      ! Normalization stride follows GOCART Chem_BiomassDiurnal (ndt = max(1,nint(dt/DT))):
-      ! average the 360s bins actually visited by a model timestep of dt seconds.
-      ndt = max(1, nint(dt / DT_DIURNAL))
-      fBoreal = 0.0_fp
-      fNonBoreal = 0.0_fp
-      NN = 0
-      do kk = 1, N, ndt
-         NN = NN + 1
-         fBoreal    = fBoreal    + Boreal(kk)
-         fNonBoreal = fNonBoreal + NonBoreal(kk)
-      end do
-      fBoreal    = fBoreal / real(NN, fp)
-      fNonBoreal = fNonBoreal / real(NN, fp)
-
-      ! Find number of seconds since beginning of the day (GMT)
-      secs = 3600.0_fp * hh + 60.0_fp * mm + ss
-
-      ! Apply diurnal factors depending on latitude
-      do j = 1, ny
-         do i = 1, nx
-            if (is_exact_zero(emission_2d(i,j))) cycle
-
-            ! Find corresponding index in diurnal cycle array
-            ! 240 = 24*60*60 / 360 (seconds per degree of longitude)
-            secs_local = secs + 240.0_fp * lons(i,j)
-            k = 1 + mod(nint(secs_local / DT_DIURNAL), N)
-            if (k < 1) k = N + k
-
-            ! Compute scaling factors normalized to preserve daily mean
-            aBoreal    = Boreal(k) / fBoreal
-            aNonBoreal = NonBoreal(k) / fNonBoreal
-
-            ! Apply based on latitude band
-            if (lats(i,j) >= 50.0_fp) then
-               emission_2d(i,j) = aBoreal * emission_2d(i,j)
-            else if (lats(i,j) >= 30.0_fp) then
-               alpha = (lats(i,j) - 30.0_fp) / 20.0_fp
-               emission_2d(i,j) = (1.0_fp - alpha) * aNonBoreal * emission_2d(i,j) + &
-                  alpha * aBoreal * emission_2d(i,j)
-            else
-               emission_2d(i,j) = aNonBoreal * emission_2d(i,j)
-            end if
-         end do
-      end do
-
-   end subroutine apply_biomass_diurnal
-
-   !! Applies emission data from ExtEmisDataType to the chemical state
-   !! using species mapping from emission configuration. Processes entire
-   !! arrays at once for efficiency and handles proper unit conversion.
-   !!
-   !! \param[in] ext_emis_data External emission data container
-   !! \param[in] config_manager Configuration manager with emission mapping
-   !! \param[inout] chem_state Chemical state to apply emissions to
-   !! \param[in] met_state Meteorological state for unit conversion
-   !! \param[in] dt Time step [s]
-   !! \param[out] rc Return code
-   subroutine catchem_emis_apply(category, global_scale, core_ptr, dt, current_time, rc)
-      use catchem_bridge_constants, only: g0, AIRMW
+   !! \param[inout] category      The emission category
+   !! \param[in]    global_scale  Scale factor of all external emissions
+   !! \param[in]    core_ptr      CATChem core handle
+   !! \param[in]    dt            Time step [s]
+   !! \param[in]    current_time  Model time, for the biomass-burning diurnal cycle
+   !! \param[in]    nlev          The model's level count
+   !! \param[out]   rc            Return code
+   subroutine catchem_emis_apply(category, global_scale, core_ptr, dt, current_time, nlev, rc)
       implicit none
 
       type(ExtEmisCategoryType), intent(inout) :: category
@@ -2012,46 +1594,31 @@ contains
       type(c_ptr), intent(in), optional :: core_ptr
       real(fp), intent(in) :: dt
       type(ESMF_Time), intent(in) :: current_time
+      integer, intent(in) :: nlev
       integer, intent(out) :: rc
 
-      ! Local variables
-      integer :: localrc, ifield, ispec, n_mapped_species
-      integer :: nx, ny, nz, i, j, k
-      character(len=EMIS_MAXSTR) :: msg, field_name, category_name
+      integer :: localrc, applyrc, ifield, ispec, n_mapped_species, ntarget
+      integer :: nx, ny, nz, ncol, c, k, hh, mm, ss, n_species
+      character(len=EMIS_MAXSTR) :: msg, apply_msg, field_name, category_name
       character(len=64) :: mapped_species_name, species_mie_name
       real(c_double) :: scale_factor
       integer(c_int) :: species_index
       character(len=*), parameter :: pName = 'catchem_emis_apply'
+      logical :: from_import
 
-      real(fp), allocatable :: emission_flux(:,:,:)
-      real(c_double) :: converter, dqa
-      logical :: is_gas, apply_bb_factor
+      type(catchem_emis_rule_t) :: rule
+      type(catchem_emis_target_t), allocatable :: targets(:)
 
       type(c_ptr) :: state_ptr, c_conc, c_airden, c_pedge, c_pblh, c_lon, c_lat, c_rh
-      real(c_double), pointer :: f_conc(:,:,:)
-      real(c_double), pointer :: f_airden(:,:,:)
-      real(c_double), pointer :: f_pedge(:,:,:)
-      real(c_double), pointer :: f_pblh(:,:)
-      real(c_double), pointer :: f_lon(:,:)
-      real(c_double), pointer :: f_lat(:,:)
-      real(c_double), pointer :: f_rh(:,:,:)
-      real(fp), allocatable :: f_delp(:,:,:)
-      real(fp), allocatable :: f_bb(:,:)
+      real(c_double), pointer :: f_chem(:,:,:)
+      real(c_double), pointer :: f_airden(:,:), f_pedge(:,:), f_rh(:,:)
+      real(c_double), pointer :: f_pblh(:), f_lon(:), f_lat(:)
+      real(ek), allocatable :: f_delp(:,:), work(:,:)
 
       interface
          type(c_ptr) function catchem_core_get_state_manager(core_ptr) bind(C, name="catchem_core_get_state_manager")
             import :: c_ptr
             type(c_ptr), value :: core_ptr
-         end function
-         integer(c_int) function catchem_state_is_species_gas(state_ptr, index) bind(C, name="catchem_state_is_species_gas")
-            import :: c_ptr, c_int
-            type(c_ptr), value :: state_ptr
-            integer(c_int), value :: index
-         end function
-         real(c_double) function catchem_state_get_species_mw(state_ptr, index) bind(C, name="catchem_state_get_species_mw")
-            import :: c_ptr, c_int, c_double
-            type(c_ptr), value :: state_ptr
-            integer(c_int), value :: index
          end function
          subroutine catchem_state_get_species_mie_name(state_ptr, index, name_out) &
             bind(C, name="catchem_state_get_species_mie_name")
@@ -2060,16 +1627,6 @@ contains
             integer(c_int), value :: index
             character(kind=c_char), intent(out) :: name_out(*)
          end subroutine
-         type(c_ptr) function catchem_state_get_pointer_2d(state_ptr, name) bind(C, name="catchem_state_get_pointer_2d")
-            import :: c_ptr, c_char
-            type(c_ptr), value :: state_ptr
-            character(kind=c_char), intent(in) :: name(*)
-         end function
-         type(c_ptr) function catchem_state_get_pointer_3d(state_ptr, name) bind(C, name="catchem_state_get_pointer_3d")
-            import :: c_ptr, c_char
-            type(c_ptr), value :: state_ptr
-            character(kind=c_char), intent(in) :: name(*)
-         end function
          integer(c_int) function catchem_state_get_species_conc_pointer_checked( &
             state_ptr, index, dim1, dim2, ptr_out) bind(C, name="catchem_state_get_species_conc_pointer_checked")
             import :: c_ptr, c_int
@@ -2096,10 +1653,16 @@ contains
       state_ptr = catchem_core_get_state_manager(core_ptr)
       if (.not. c_associated(state_ptr)) return
 
-      ! Get dimensions from the first loaded field
+      ! The local grid, from the first field that has data. An import-fed field may carry one level, so the
+      ! level count of an import-fed category is the model's.
       nx = 0; ny = 0; nz = 0
       do ifield = 1, category%n_fields
-         if (category%fields(ifield)%is_loaded .and. allocated(category%fields(ifield)%emission_data)) then
+         if (category%fields(ifield)%from_import .and. associated(category%fields(ifield)%import_data)) then
+            nx = size(category%fields(ifield)%import_data, 1)
+            ny = size(category%fields(ifield)%import_data, 2)
+            nz = nlev
+            exit
+         else if (category%fields(ifield)%is_loaded .and. allocated(category%fields(ifield)%emission_data)) then
             nx = size(category%fields(ifield)%emission_data, 1)
             ny = size(category%fields(ifield)%emission_data, 2)
             nz = size(category%fields(ifield)%emission_data, 3)
@@ -2108,8 +1671,9 @@ contains
       end do
 
       if (nx == 0 .or. ny == 0 .or. nz == 0) return
+      ncol = nx * ny
 
-      ! Get meteorological state pointers
+      ! The meteorology, as columns by levels: the state manager's buffers, no copies.
       c_pedge = catchem_state_get_pointer_3d(state_ptr, 'PEDGE' // c_null_char)
       c_airden = catchem_state_get_pointer_3d(state_ptr, 'AIRDEN_DRY' // c_null_char)
       c_pblh = catchem_state_get_pointer_2d(state_ptr, 'PBLH' // c_null_char)
@@ -2124,160 +1688,133 @@ contains
          return
       end if
 
-      call c_f_pointer(c_pedge, f_pedge, [nx, ny, nz+1])
-      call c_f_pointer(c_airden, f_airden, [nx, ny, nz])
-      if (c_associated(c_pblh)) call c_f_pointer(c_pblh, f_pblh, [nx, ny])
-      if (c_associated(c_lon)) call c_f_pointer(c_lon, f_lon, [nx, ny])
-      if (c_associated(c_lat)) call c_f_pointer(c_lat, f_lat, [nx, ny])
-      if (c_associated(c_rh)) call c_f_pointer(c_rh, f_rh, [nx, ny, nz])
+      ! A pointer left null is an absent optional argument of the shared step.
+      nullify(f_pblh, f_lon, f_lat, f_rh, f_chem)
+      call c_f_pointer(c_pedge, f_pedge, [ncol, nz+1])
+      call c_f_pointer(c_airden, f_airden, [ncol, nz])
+      if (c_associated(c_pblh)) call c_f_pointer(c_pblh, f_pblh, [ncol])
+      if (c_associated(c_lon)) call c_f_pointer(c_lon, f_lon, [ncol])
+      if (c_associated(c_lat)) call c_f_pointer(c_lat, f_lat, [ncol])
+      if (c_associated(c_rh)) call c_f_pointer(c_rh, f_rh, [ncol, nz])
 
-      allocate(emission_flux(nx, ny, nz))
-      allocate(f_delp(nx, ny, nz))
+      allocate(work(ncol, nz))
+      allocate(f_delp(ncol, nz))
 
       ! Compute f_delp from f_pedge (PEDGE goes from top to surface)
       do k = 1, nz
-         do j = 1, ny
-            do i = 1, nx
-               f_delp(i, j, k) = abs(f_pedge(i, j, k) - f_pedge(i, j, k+1))
-            end do
+         do c = 1, ncol
+            f_delp(c, k) = abs(f_pedge(c, k) - f_pedge(c, k+1))
          end do
       end do
 
+      hh = 0; mm = 0; ss = 0
+      if (category%diurnal_bb) then
+         call ESMF_TimeGet(current_time, h=hh, m=mm, s=ss, rc=localrc)
+         if (ESMF_LogFoundError(rcToCheck=localrc, msg=ESMF_LOGERR_PASSTHRU, &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)) return
+      end if
+
       category_name = trim(category%category_name)
+      n_species = 0
 
       ! Loop through all fields in this category
       do ifield = 1, category%n_fields
-         if (.not. category%fields(ifield)%is_loaded .or. .not. allocated(category%fields(ifield)%emission_data)) cycle
+         from_import = category%fields(ifield)%from_import .and. associated(category%fields(ifield)%import_cols)
+         if (.not. from_import) then
+            if (.not. category%fields(ifield)%is_loaded .or. .not. allocated(category%fields(ifield)%emission_data)) cycle
+         end if
 
          field_name = trim(category%fields(ifield)%field_name)
-         emission_flux(:,:,:) = category%fields(ifield)%emission_data(:,:,:,1)
-         emission_flux = emission_flux * category%global_scale * global_scale
 
-         if (category%diurnal_bb .and. c_associated(c_lon) .and. c_associated(c_lat)) then
-            call apply_biomass_diurnal(emission_flux(:,:,1), real(f_lon, fp), real(f_lat, fp), current_time, dt, nx, ny, localrc)
-         end if
-
-         if (trim(category%vertical_dist) /= 'none' .and. trim(category%vertical_dist) /= '') then
-            if (c_associated(c_pblh)) then
-               call distribute_emissions_vertical(emission_flux, f_delp, real(f_airden, fp), real(f_pblh, fp), &
-                  category%vertical_dist, nx, ny, nz)
-            else
-               write(msg, '(A,A)') trim(pName), ': Missing PBLH for vertical distribution'
-               call ESMF_LogWrite(msg, ESMF_LOGMSG_WARNING, rc=localrc)
-            end if
-         end if
-
+         ! The tracers this field maps to. A target that is not a species (a MET_ alias: the meteorological
+         ! fields are bound in the state manager by bind_static_field) is not an emission.
          n_mapped_species = catchem_config_get_emission_species_map_count(core_ptr, trim(category_name) // c_null_char, trim(field_name) // c_null_char)
-
+         if (.not. allocated(targets)) allocate(targets(max(1, n_mapped_species)))
+         if (size(targets) < n_mapped_species) then
+            deallocate(targets)
+            allocate(targets(n_mapped_species))
+         end if
+         ntarget = 0
          do ispec = 1, n_mapped_species
             call catchem_config_get_emission_species_map_at(core_ptr, trim(category_name) // c_null_char, trim(field_name) // c_null_char, ispec - 1, &
                mapped_species_name, 64_c_int, scale_factor, species_index)
             call clean_c_string(mapped_species_name)
+            if (species_index <= 0) cycle
 
-            if (species_index <= 0) then
-               ! Try MET alias if it maps to MET_
-               if (len_trim(mapped_species_name) > 4 .and. (trim(mapped_species_name(1:4)) == 'MET_' .or. trim(mapped_species_name(1:4)) == 'met_')) then
-                  ! Meteorological fields are already bound in StateManager during NUOPC import
-                  cycle
-               end if
-               cycle
-            end if
-
-            if (catchem_state_get_species_conc_pointer_checked(state_ptr, species_index, &
-               int(nx * ny, c_int), int(nz, c_int), c_conc) /= 0_c_int) then
-               rc = CC_FAILURE
-               return
-            end if
-
-            call c_f_pointer(c_conc, f_conc, [nx, ny, nz])
-
-            is_gas = (catchem_state_is_species_gas(state_ptr, species_index) /= 0)
+            ntarget = ntarget + 1
+            targets(ntarget)%name = mapped_species_name
+            targets(ntarget)%index = int(species_index)
+            targets(ntarget)%scale = scale_factor
+            targets(ntarget)%is_gas = (catchem_state_is_species_gas(state_ptr, species_index) /= 0)
+            targets(ntarget)%mw = 0.0_ek
+            if (targets(ntarget)%is_gas) targets(ntarget)%mw = catchem_state_get_species_mw(state_ptr, species_index)
             species_mie_name = ''
             call catchem_state_get_species_mie_name(state_ptr, species_index, species_mie_name)
             call clean_c_string(species_mie_name)
+            targets(ntarget)%mie_name = species_mie_name
+         end do
+         if (ntarget == 0) cycle
 
-            if (is_gas) then
-               converter = AIRMW / catchem_state_get_species_mw(state_ptr, species_index) * 1.0e6_c_double
-            else
-               converter = 1.0e9_c_double
+         ! The tracer buffer: one host array of columns by levels by species (species 1 is its start).
+         if (.not. associated(f_chem)) then
+            n_species = int(catchem_state_get_species_count(state_ptr))
+            if (n_species < 1 .or. catchem_state_get_species_conc_pointer_checked(state_ptr, 1_c_int, &
+               int(ncol, c_int), int(nz, c_int), c_conc) /= 0_c_int) then
+               rc = CC_FAILURE
+               return
             end if
+            call c_f_pointer(c_conc, f_chem, [ncol, nz, n_species])
+         end if
 
-            ! Legacy FBB applies to organic/brown-carbon optics classes.  Use
-            ! configured species optics metadata, never tracer names.
-            apply_bb_factor = category%use_oc_fbb .and. .not. is_gas .and. &
-               (emis_lower(trim(species_mie_name)) == 'oc' .or. emis_lower(trim(species_mie_name)) == 'br')
-            if (apply_bb_factor .and. c_associated(c_rh)) then
-               if (.not. allocated(f_bb)) allocate(f_bb(nx, ny))
-               call compute_bb_emission_factor(emission_flux, f_rh, trim(species_mie_name), &
-                  real(scale_factor, fp), dt, f_bb, localrc)
-               if (localrc /= CC_SUCCESS) then
-                  f_bb = 1.0_fp
-                  write(msg, '(A,A,A,A)') trim(pName), ': Mie fire limiter unavailable for target ', &
-                     trim(mapped_species_name), ' (emission retained)'
-                  call ESMF_LogWrite(trim(msg), ESMF_LOGMSG_WARNING, rc=localrc)
-               end if
-            else if (apply_bb_factor) then
-               if (.not. allocated(f_bb)) allocate(f_bb(nx, ny))
-               f_bb = 1.0_fp
-            end if
+         rule%category = category_name
+         rule%field = field_name
+         rule%units = category%fields(ifield)%units
+         rule%vertical_dist = category%vertical_dist
+         rule%apply_method = category%apply_method
+         rule%category_scale = real(category%global_scale, ek)
+         rule%global_scale = real(global_scale, ek)
+         rule%diurnal_bb = category%diurnal_bb
+         rule%use_oc_fbb = category%use_oc_fbb
 
-            ! Preserve the legacy CATChem replacement contract.  The legacy
-            ! adapter constructed a zeroed full-domain tendency and assigned
-            ! it wholesale for a "replace" category.  Clearing first is
-            ! therefore required even when a source cell is zero, missing, or
-            ! rejected (for example an invalid ocean-DMS climatology value).
-            ! Without this, non-advected inputs such as dms_in retain stale
-            ! values in the persistent unified chemistry buffer and continue
-            ! to drive subsequent process timesteps.
-            if (trim(category%apply_method) == 'replace') f_conc = 0.0_c_double
-
-            do k = 1, nz
-               do j = 1, ny
-                  do i = 1, nx
-                     if (emission_flux(i,j,k) > 0.0_fp) then
-                        select case (trim(category%fields(ifield)%units))
-                         case('nmol/l', 'nmol/L', 'NMOL/L')
-                           ! Reject unmasked fill-value/land contamination before it reaches DMSemission.
-                           if (.not. ieee_is_finite(emission_flux(i,j,k)) .or. &
-                              emission_flux(i,j,k) > DMS_OCEAN_NMOLL_MAX) cycle
-                           dqa = emission_flux(i,j,k) * scale_factor
-                         case ('1/cm3', '1/cm^3', '#/cm3', 'molec/cm3')
-                           dqa = emission_flux(i,j,k) * scale_factor / AVO * AIRMW / f_airden(i,j,k) * 1.e3_c_double
-                         case ('mol/mol', 'MOL/MOL')
-                           dqa = emission_flux(i,j,k) * scale_factor * 1.e6_c_double
-                         case ('kg/m2/s', 'KG/M2/S')
-                           if (1.01_fp * emission_flux(i,j,k) / category%global_scale / global_scale > EMIS_ACCEPT) cycle
-                           dqa = emission_flux(i,j,k) * scale_factor * dt * g0 / f_delp(i,j,k) * converter
-                         case default
-                           write(msg, '(A,A,A)') trim(pName), ': Unrecognized emission field units: ', &
-                              trim(category%fields(ifield)%units)
-                           call ESMF_LogWrite(msg, ESMF_LOGMSG_WARNING, rc=localrc)
-                           dqa = 0.0_c_double
-                        end select
-
-                        if (apply_bb_factor .and. allocated(f_bb)) dqa = dqa * real(f_bb(i,j), c_double)
-
-                        if (trim(category%apply_method) == 'replace') then
-                           f_conc(i,j,k) = dqa
-                        else
-                           f_conc(i,j,k) = f_conc(i,j,k) + dqa
-                        end if
-                     end if
-                  end do
-               end do
-            end do
+         if (from_import) then
+            ! The provider's memory, in place: level 1 of a surface category, every level of a 3-D one
+            ! (flipped when the category sets reverse_vertical).
+            rule%surface_only = category%is_2d
+            rule%reverse_vertical = category%reverse_vertical
+            call catchem_emis_apply_field(rule, ntarget, targets, ncol, nz, size(category%fields(ifield)%import_cols, 2), &
+               category%fields(ifield)%import_cols, f_delp, f_airden, real(dt, ek), hh, mm, ss, n_species, f_chem, work, &
+               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=compute_bb_emission_factor)
+         else
+            ! The readers left the field on the model's levels, already flipped where the file needs it.
+            rule%surface_only = .false.
+            rule%reverse_vertical = .false.
+            call catchem_emis_apply_field(rule, ntarget, targets, ncol, nz, size(category%fields(ifield)%emission_data, 3), &
+#ifdef USE_REAL4
+               real(category%fields(ifield)%emission_data(:,:,:,1), ek), &
+#else
+               category%fields(ifield)%emission_data(:,:,:,1), &
+#endif
+               f_delp, f_airden, real(dt, ek), hh, mm, ss, n_species, f_chem, work, &
+               applyrc, apply_msg, pblh=f_pblh, lon=f_lon, lat=f_lat, rh=f_rh, bb_factor=compute_bb_emission_factor)
+         end if
+         if (applyrc /= CC_SUCCESS) then
+            call ESMF_LogWrite(trim(pName)//': '//trim(apply_msg), ESMF_LOGMSG_ERROR, rc=localrc)
+            rc = CC_FAILURE
+            return
+         end if
+         if (len_trim(apply_msg) > 0) call ESMF_LogWrite(trim(pName)//': '//trim(apply_msg), ESMF_LOGMSG_WARNING, rc=localrc)
 
 #ifdef CATCHEM_TRACE_NUOPC
-            if (emis_lower(trim(mapped_species_name)) == 'bc1') then
+         do ispec = 1, ntarget
+            if (emis_lower(trim(targets(ispec)%name)) == 'bc1') then
                write(*,'(A,A,A,A,A,ES12.4,A,ES12.4,A,ES12.4)') &
                   '[CATCHEM TRACE] BC1 after emission category=', trim(category_name), &
-                  ' field=', trim(field_name), ' min=', minval(f_conc), &
-                  ' max=', maxval(f_conc), ' sum=', sum(f_conc)
+                  ' field=', trim(field_name), ' min=', minval(f_chem(:,:,targets(ispec)%index)), &
+                  ' max=', maxval(f_chem(:,:,targets(ispec)%index)), ' sum=', sum(f_chem(:,:,targets(ispec)%index))
                call flush(6)
             end if
-#endif
-
          end do
+#endif
       end do
 
       if (catchem_state_mark_chem_host_modified(state_ptr) /= 0_c_int) then
@@ -2285,8 +1822,8 @@ contains
          return
       end if
 
-      deallocate(f_delp, emission_flux)
-      if (allocated(f_bb)) deallocate(f_bb)
+      deallocate(f_delp, work)
+      if (allocated(targets)) deallocate(targets)
    end subroutine catchem_emis_apply
 
    !> \brief Lowercase a string (ASCII only)
@@ -2880,7 +2417,7 @@ contains
       integer, intent(out) :: rc
 
       ! Local variables
-      integer :: localrc, icat, ifield
+      integer :: localrc, icat, ifield, nl_import
       character(len=EMIS_MAXSTR) :: msg
       character(len=64) :: field_name, category_name
       character(len=128) :: description
@@ -2910,7 +2447,8 @@ contains
 
             if (.not. ext_emis_data%categories(icat)%fields(ifield)%diagnostic) cycle
             if (.not. ext_emis_data%categories(icat)%fields(ifield)%is_loaded) cycle
-            if (.not. allocated(ext_emis_data%categories(icat)%fields(ifield)%emission_data)) cycle
+            if (.not. ext_emis_data%categories(icat)%fields(ifield)%from_import .and. &
+               .not. allocated(ext_emis_data%categories(icat)%fields(ifield)%emission_data)) cycle
 
             field_name = trim(ext_emis_data%categories(icat)%fields(ifield)%field_name)
             field_name = "emis_" // trim(category_name) // "_" // trim(field_name)  ! Prefix for diagnostics
@@ -2918,7 +2456,26 @@ contains
             units = trim(ext_emis_data%categories(icat)%fields(ifield)%units)
 
             ! Write field based on whether it's gridded (2D) or not (3D)
-            if (ext_emis_data%categories(icat)%gridded .and. &
+            if (ext_emis_data%categories(icat)%fields(ifield)%from_import) then
+               ! An import-fed field has no emission_data: write the provider's memory, as the shared
+               ! emission step reads it (the surface level of a 2-D field; a 3-D field with level 1 at the
+               ! surface).
+               if (.not. associated(ext_emis_data%categories(icat)%fields(ifield)%import_data)) cycle
+               nl_import = size(ext_emis_data%categories(icat)%fields(ifield)%import_data, 3)
+               if (ext_emis_data%categories(icat)%fields(ifield)%is_2d) then
+                  call write_emission_field_2d(IO, grid, field_name, &
+                     real(ext_emis_data%categories(icat)%fields(ifield)%import_data(:,:,1), fp), &
+                     description, units, filename, time_slice, localrc)
+               else if (ext_emis_data%categories(icat)%reverse_vertical) then
+                  call write_emission_field_3d(IO, grid, field_name, &
+                     real(ext_emis_data%categories(icat)%fields(ifield)%import_data(:,:,nl_import:1:-1), fp), &
+                     description, units, filename, time_slice, localrc)
+               else
+                  call write_emission_field_3d(IO, grid, field_name, &
+                     real(ext_emis_data%categories(icat)%fields(ifield)%import_data, fp), &
+                     description, units, filename, time_slice, localrc)
+               end if
+            else if (ext_emis_data%categories(icat)%gridded .and. &
                ext_emis_data%categories(icat)%fields(ifield)%is_2d) then
                ! 2D gridded emission field
                call write_emission_field_2d(IO, grid, field_name, &
