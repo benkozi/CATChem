@@ -222,7 +222,8 @@ module CATChem_API
          type(CATChem_Host_Interval_v1), intent(in) :: interval
       end function
 
-      integer(c_int) function catchem_core_run_process_checked(core_ptr, invocation, operation_status, publication_eligible, import_generation) &
+      integer(c_int) function catchem_core_run_process_checked(core_ptr, invocation, operation_status, &
+         publication_eligible, import_generation) &
          bind(C, name="catchem_core_run_process_checked")
          import :: c_ptr, c_int, c_int64_t, catchem_process_invocation_v1
          type(c_ptr), value :: core_ptr
@@ -238,7 +239,8 @@ module CATChem_API
          integer(c_int64_t), value :: interval_id
       end function
 
-      integer(c_int) function catchem_core_get_process_contract_checked(core_ptr, process_index, descriptor, process_name, name_len) &
+      integer(c_int) function catchem_core_get_process_contract_checked(core_ptr, process_index, descriptor, &
+         process_name, name_len) &
          bind(C, name="catchem_core_get_process_contract_checked")
          import :: c_ptr, c_int, c_char, CATChem_Process_Contract_v1
          type(c_ptr), value :: core_ptr
@@ -247,7 +249,8 @@ module CATChem_API
          character(kind=c_char), intent(out) :: process_name(*)
       end function
 
-      integer(c_int) function catchem_core_get_process_field_checked(core_ptr, process_index, field_index, descriptor, field_name, name_len, units, units_len) &
+      integer(c_int) function catchem_core_get_process_field_checked(core_ptr, process_index, field_index, descriptor, &
+         field_name, name_len, units, units_len) &
          bind(C, name="catchem_core_get_process_field_checked")
          import :: c_ptr, c_int, c_char, CATChem_Process_Field_v1
          type(c_ptr), value :: core_ptr

@@ -429,7 +429,7 @@ contains
       integer :: localPet, petCount
       integer :: item, coord_item, rank, localDeCount, numLevels, localDe, localrc
       character(len=ESMF_MAXSTR) :: field_name
-      character(len=NUOPC_PATH_LEN) :: msg
+      character(len=256) :: msg
       integer, dimension(2) :: lb, ub
       logical :: has_tracer_array
       logical :: has_import_fields
@@ -632,7 +632,7 @@ contains
       type(ESMF_State) :: importState
       integer :: i, n_removed, localrc
       logical :: connected
-      character(len=NUOPC_PATH_LEN) :: msg
+      character(len=256) :: msg
 
       rc = ESMF_SUCCESS
       n_removed = 0

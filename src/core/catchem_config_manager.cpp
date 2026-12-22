@@ -327,9 +327,9 @@ namespace catchem {
     std::vector<std::string> ProcessConfig::flat_option_keys() const {
         const auto& framework_keys = process_framework_keys();
         std::vector<std::string> keys;
-        if (!settings_node_.IsDefined() || !settings_node_.IsMap())
+        if (!settings_node.IsDefined() || !settings_node.IsMap())
             return keys;
-        for (const auto& entry : settings_node_) {
+        for (const auto& entry : settings_node) {
             const std::string key = entry.first.as<std::string>();
             // A nested block with options is reported by option_paths().  An
             // empty block has no options to report there, so it is listed
@@ -1044,8 +1044,8 @@ namespace catchem {
                 add("emissions", prefix + "/extemis/source", "unknown source value: " + value,
                     "use one of: file, nuopc_import");
         };
-        validate_emission_source(root_node_["processes"], "processes");
-        validate_emission_source(root_node_["process"], "process");
+        validate_emission_source(root_node["processes"], "processes");
+        validate_emission_source(root_node["process"], "process");
 
         for (const auto& [category_name, category] : data.emission_mappings) {
             for (const auto& [field_name, field] : category.fields) {

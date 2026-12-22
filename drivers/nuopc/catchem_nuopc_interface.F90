@@ -1689,11 +1689,11 @@ contains
       type(ESMF_Field) :: field
       type(ESMF_StateItem_Flag) :: item_type
       real(ESMF_KIND_R8), pointer :: fptr3d(:,:,:)
-      character(len=NUOPC_LONG_NAME_LEN) :: path, category_name, variable_name
+      character(len=128) :: path, category_name, variable_name
       character(len=ESMF_MAXSTR) :: share_status
       integer :: n, islash, n_bound, localrc
       logical :: bound, share_present, share_set
-      character(len=NUOPC_PATH_LEN) :: msg
+      character(len=256) :: msg
 
       rc = ESMF_SUCCESS
       n_bound = 0
