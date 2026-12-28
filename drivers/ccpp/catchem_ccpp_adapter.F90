@@ -10,23 +10,30 @@ module catchem_ccpp_adapter
    use CATChem_API, only: CATChem_Manifest_Species_v1
    use catchem_ccpp_conversion, only: catchem_gas_mass_ratio_to_dry_ppmv, &
                                       catchem_dry_ppmv_to_gas_mass_ratio, catchem_aerosol_mass_ratio_to_dry_ug_kg, &
-                                      catchem_host_ppmv_to_dry, CATCHEM_AMOUNT_MOLE_FRACTION, CATCHEM_AMOUNT_MASS_RATIO, &
+                                      catchem_host_ppmv_to_dry, CATCHEM_AMOUNT_MOLE_FRACTION, CATCHEM_AMOUNT_MASS_RATIO, M_DRY_AIR_KG_MOL, &
                                       CATCHEM_AIR_DRY, CATCHEM_AIR_MOIST, CATCHEM_AIR_TOTAL_CONDENSATE, CATCHEM_CONVERSION_OK
    use catchem_ccpp_context, only: ccpp_context_handle, catchem_ccpp_context_species, &
                                    catchem_ccpp_context_model, catchem_ccpp_context_stage, catchem_ccpp_context_species_count, &
                            catchem_ccpp_context_set_mapping, catchem_ccpp_context_get_mapping, catchem_ccpp_context_clear_mapping, &
-                                   catchem_ccpp_context_stage_tendency, catchem_ccpp_context_apply_tendency, &
-                                  catchem_ccpp_context_cancel_tendency, catchem_ccpp_context_cancel, catchem_ccpp_context_buffers, &
-                                   CATCHEM_CONTEXT_SUCCESS
+                                   catchem_ccpp_context_buffers, &
+                                   catchem_ccpp_context_group_begin, catchem_ccpp_context_group_end, &
+                                   catchem_ccpp_context_group_is_open, catchem_ccpp_context_group_buffers, &
+                                   CATCHEM_CONTEXT_GROUP_DENSITIES, CATCHEM_CONTEXT_SUCCESS
    implicit none
    private
    integer, parameter :: amount_unspecified = 0, amount_mole_fraction = 1
    integer, parameter :: amount_mass_ratio = 2, amount_number = 3
    integer, parameter :: basis_dry = 1, basis_moist = 2, basis_total = 3
+   !> Where each density sits in the buffer a group exchange keeps.
+   integer, parameter :: group_host_density = 1, group_dry_density = 2
+   integer, parameter :: group_host_number_density = 3, group_dry_number_density = 4
+   !> CATCHEM_CCPP_DEBUG, read once: 0 not read yet, 1 off, 2 on.
+   integer, save :: debug_switch = 0
    public :: catchem_ccpp_register_constituents, catchem_ccpp_build_mapping
    public :: catchem_ccpp_process_is_active
    public :: catchem_ccpp_gather, catchem_ccpp_run_selected, catchem_ccpp_convert_to_host
-   public :: catchem_ccpp_stage_tendency, catchem_ccpp_apply_tendency, catchem_ccpp_cancel_tendency
+   public :: catchem_ccpp_group_state, catchem_ccpp_group_publish, catchem_ccpp_debug
+   public :: catchem_ccpp_host_to_dry
    public :: catchem_ccpp_begin_import, catchem_ccpp_bind_met_2d, catchem_ccpp_bind_met_3d
    public :: catchem_ccpp_bind_met_vertical
 
@@ -150,7 +157,8 @@ contains
          errflg = 1
          return
       end if
-      if (.not. all(ieee_is_finite(values)) .or. any(abs(values) >= 1.0e20_kind_phys)) then
+      ! One pass: a NaN fails the comparison as an infinity and a fill value do.
+      if (any(.not. (abs(values) < 1.0e20_kind_phys))) then
          write (errmsg, '(a,a,a,es24.16)') 'CATChem cannot bind non-finite or fill-valued host field ', &
             trim(name), '; first value=', real(values(1), c_double)
          errflg = 1
@@ -193,7 +201,8 @@ contains
          errflg = 1
          return
       end if
-      if (.not. all(ieee_is_finite(values)) .or. any(abs(values) >= 1.0e20_kind_phys)) then
+      ! One pass: a NaN fails the comparison as an infinity and a fill value do.
+      if (any(.not. (abs(values) < 1.0e20_kind_phys))) then
          errmsg = 'CATChem cannot bind non-finite or fill-valued host field '//trim(name)//'.'
          errflg = 1
          return
@@ -239,7 +248,8 @@ contains
          errflg = 1
          return
       end if
-      if (.not. all(ieee_is_finite(values)) .or. any(abs(values) >= 1.0e20_kind_phys)) then
+      ! One pass: a NaN fails the comparison as an infinity and a fill value do.
+      if (any(.not. (abs(values) < 1.0e20_kind_phys))) then
          errmsg = 'CATChem cannot bind non-finite or fill-valued host field '//trim(name)//'.'
          errflg = 1
          return
@@ -647,6 +657,7 @@ contains
       integer(c_int) :: cstatus, cvt_status, amount_type, air_basis
       integer :: i, slot, col, lev
       real(c_double) :: host_value, converted
+      logical :: layer_converted
       errmsg = ''
       errflg = 0
       if (size(staging, 1) /= size(host, 1) .or. size(staging, 2) /= size(host, 2) .or. &
@@ -687,6 +698,12 @@ contains
             errflg = 1
             return
          end if
+         ! The whole constituent in one loop, the species' branch taken once. It declines when any value does
+         ! not convert; the loop below then converts one value at a time and names the one that fails.
+         call catchem_ccpp_host_to_dry(btest(d%flags, 0), amount_type, air_basis, d%molecular_weight_kg_mol, &
+                                       host(:, :, slot), host_density, dry_density, host_number_density, &
+                                       dry_number_density, staging(:, :, i), layer_converted)
+         if (layer_converted) cycle
          do lev = 1, size(host, 2)
             do col = 1, size(host, 1)
                ! FV3 tracer transport can leave small negative mixing ratios in
@@ -741,7 +758,7 @@ contains
       character(len=512) :: name, standard_name, units
       integer(c_int) :: cstatus, cvt_status, amount_type, air_basis
       integer :: i, slot, col, lev
-      real(c_double) :: value, converted, dry_ratio
+      real(c_double) :: value, converted
       real(kind_phys), allocatable :: output_candidate(:, :, :)
       integer :: allocation_status
 
@@ -801,53 +818,9 @@ contains
                   errflg = 1
                   return
                end if
-               if (btest(d%flags, 0)) then
-                  if (amount_type == CATCHEM_AMOUNT_MOLE_FRACTION) then
-                     select case (air_basis)
-                     case (CATCHEM_AIR_DRY)
-                        converted = value
-                        cvt_status = CATCHEM_CONVERSION_OK
-                     case (CATCHEM_AIR_MOIST, CATCHEM_AIR_TOTAL_CONDENSATE)
-                        if (.not. ieee_is_finite(real(host_number_density(col, lev), c_double)) .or. &
-                            .not. ieee_is_finite(real(dry_number_density(col, lev), c_double))) then
-                           cvt_status = 1_c_int
-                           converted = 0.0_c_double
-                        else
-                           if (host_number_density(col, lev) <= 0.0_kind_phys .or. dry_number_density(col, &
-                                                                                                      lev) <= 0.0_kind_phys) then
-                              cvt_status = 1_c_int
-                              converted = 0.0_c_double
-                           else
-                              converted = value*real(dry_number_density(col, lev), c_double)/ &
-                                          real(host_number_density(col, lev), c_double)
-                              cvt_status = merge(CATCHEM_CONVERSION_OK, 1_c_int, ieee_is_finite(converted))
-                           end if
-                        end if
-                     case default
-                        cvt_status = 1_c_int
-                        converted = 0.0_c_double
-                     end select
-                  else if (amount_type == CATCHEM_AMOUNT_MASS_RATIO) then
-                     call catchem_dry_ppmv_to_gas_mass_ratio(value, amount_type, d%molecular_weight_kg_mol, dry_ratio, &
-                                                             cvt_status)
-                     if (cvt_status == CATCHEM_CONVERSION_OK) then
-                        call convert_dry_mass_ratio_to_host(dry_ratio, air_basis, host_density(col, lev), &
-                                                            dry_density(col, lev), converted, cvt_status)
-                     end if
-                  else
-                     cvt_status = 1_c_int
-                     converted = 0.0_c_double
-                  end if
-               else
-                  if (amount_type /= CATCHEM_AMOUNT_MASS_RATIO) then
-                     cvt_status = 1_c_int
-                     converted = 0.0_c_double
-                  else
-                     dry_ratio = value*1.0e-9_c_double
-                     call convert_dry_mass_ratio_to_host(dry_ratio, air_basis, host_density(col, lev), &
-                                                         dry_density(col, lev), converted, cvt_status)
-                  end if
-               end if
+               call canonical_to_host_value(value, btest(d%flags, 0), amount_type, air_basis, d%molecular_weight_kg_mol, &
+                                            host_density(col, lev), dry_density(col, lev), host_number_density(col, lev), &
+                                            dry_number_density(col, lev), converted, cvt_status)
                if (cvt_status /= CATCHEM_CONVERSION_OK .or. .not. ieee_is_finite(converted)) then
                   errmsg = 'CATChem output conversion failed for constituent '//trim(name)
                   errflg = 1
@@ -870,308 +843,437 @@ contains
       host_candidate = output_candidate
    end subroutine
 
-   !> \brief Convert a process result to a token-bound host-unit tendency.
-   !> \param handle Context that owns the pending interval and staging state.
-   !> \param token Host interval token receiving this process contribution.
-   !> \param process Name of the selected CATChem process.
-   !> \param duration_seconds Duration represented by this process result.
-   !> \param host_map One-based CCPP slot for each CATChem species.
-   !> \param before_host Full host constituent state before this process ran.
-   !> \param after_canonical CATChem result in column, level, species order.
-   !> \param host_density Moist-air density in kg m-3.
-   !> \param dry_density Dry-air density in kg m-3.
-   !> \param host_number_density Moist-air number density in molecules cm-3.
-   !> \param dry_number_density Dry-air number density in molecules cm-3.
-   !> \param errmsg Error detail on failure.
-   !> \param errflg Zero on success; nonzero on failure.
-   subroutine catchem_ccpp_stage_tendency(handle, token, process, duration_seconds, host_map, before_host, &
-                                          after_canonical, host_density, dry_density, host_number_density, &
-                                          dry_number_density, errmsg, errflg)
-      type(ccpp_context_handle), intent(in) :: handle
-      integer(c_int64_t), intent(in) :: token
-      character(len=*), intent(in) :: process
-      real(c_double), intent(in) :: duration_seconds
-      integer, intent(in) :: host_map(:)
-      real(kind_phys), intent(in) :: before_host(:, :, :)
-      real(c_double), intent(in) :: after_canonical(:, :, :)
-      real(kind_phys), intent(in) :: host_density(:, :), dry_density(:, :)
+   !> \brief Convert one constituent from host units to CATChem's, every cell in one loop.
+   !! The arithmetic is that of catchem_gas_mass_ratio_to_dry_ppmv, catchem_host_ppmv_to_dry and
+   !! catchem_aerosol_mass_ratio_to_dry_ug_kg, in their order of operations, so a converted layer has their
+   !! bits; negative host values are taken as zero, as catchem_ccpp_gather takes them. Nothing is reported
+   !! about a value that does not convert: the caller converts the layer one value at a time to find it.
+   !> \param gas True for a gas, false for an aerosol.
+   !> \param amount_type The host's amount type for this constituent.
+   !> \param air_basis The host's air basis for this constituent.
+   !> \param molecular_weight_kg_mol Molecular weight, used for a gas held as a mass ratio.
+   !> \param host The constituent in host units (column, level).
+   !> \param host_density Moist-air mass density.
+   !> \param dry_density Dry-air mass density.
+   !> \param host_number_density Moist-air number density.
+   !> \param dry_number_density Dry-air number density.
+   !> \param converted The constituent in CATChem's units: dry ppmv for a gas, dry ug kg-1 for an aerosol.
+   !> \param ok True when every value converted; false leaves converted undefined.
+   subroutine catchem_ccpp_host_to_dry(gas, amount_type, air_basis, molecular_weight_kg_mol, host, host_density, &
+                                       dry_density, host_number_density, dry_number_density, converted, ok)
+      logical, intent(in) :: gas
+      integer(c_int), intent(in) :: amount_type, air_basis
+      real(c_double), intent(in) :: molecular_weight_kg_mol
+      real(kind_phys), intent(in) :: host(:, :), host_density(:, :), dry_density(:, :)
       real(kind_phys), intent(in) :: host_number_density(:, :), dry_number_density(:, :)
-      character(len=*), intent(out) :: errmsg
-      integer, intent(out) :: errflg
-      real(kind_phys), allocatable :: after_host(:, :, :)
-      real(c_double), allocatable :: contribution(:, :, :)
-      integer(c_int) :: status
-      integer :: i, col, lev, slot, ierr
-      real(c_double) :: initial_value, final_value, rate
+      real(c_double), intent(out) :: converted(:, :)
+      logical, intent(out) :: ok
+      real(c_double), parameter :: largest = huge(1.0_c_double)
+      real(c_double) :: host_value, dry_ratio, moist, dry, value
+      logical :: dry_basis, bad
+      integer :: col, lev
 
-      errmsg = ''
-      errflg = 0
-      ! Photolysis publishes derived rates, never a chemical concentration tendency.
-      if (trim(process) == 'photolysis') return
-      if (.not. ieee_is_finite(duration_seconds)) then
-         errmsg = 'CATChem contribution duration is nonfinite.'
-         errflg = 1
-         call discard_staged_output(handle)
+      ok = .false.
+      dry_basis = air_basis == CATCHEM_AIR_DRY
+      if (.not. dry_basis .and. air_basis /= CATCHEM_AIR_MOIST .and. air_basis /= CATCHEM_AIR_TOTAL_CONDENSATE) return
+      bad = .false.
+      if (amount_type == CATCHEM_AMOUNT_MASS_RATIO) then
+         if (gas) then
+            if (.not. ieee_is_finite(molecular_weight_kg_mol)) return
+            if (molecular_weight_kg_mol <= 0.0_c_double) return
+         end if
+         do lev = 1, size(host, 2)
+            do col = 1, size(host, 1)
+               host_value = max(0.0_c_double, real(host(col, lev), c_double))
+               if (dry_basis) then
+                  dry_ratio = host_value
+               else
+                  moist = real(host_density(col, lev), c_double)
+                  dry = real(dry_density(col, lev), c_double)
+                  ! A comparison is false for a NaN, so this also refuses one.
+                  if (.not. (moist > 0.0_c_double .and. moist <= largest .and. dry > 0.0_c_double .and. dry <= largest)) &
+                     bad = .true.
+                  dry_ratio = (host_value*moist)/dry
+               end if
+               if (gas) then
+                  value = ((dry_ratio*M_DRY_AIR_KG_MOL)/molecular_weight_kg_mol)*1.0e6_c_double
+               else
+                  value = dry_ratio*1.0e9_c_double
+               end if
+               if (.not. (value <= largest)) bad = .true.
+               converted(col, lev) = value
+            end do
+         end do
+      else if (amount_type == CATCHEM_AMOUNT_MOLE_FRACTION) then
+         if (.not. gas) return
+         do lev = 1, size(host, 2)
+            do col = 1, size(host, 1)
+               host_value = max(0.0_c_double, real(host(col, lev), c_double))
+               if (dry_basis) then
+                  value = host_value
+               else
+                  moist = real(host_number_density(col, lev), c_double)
+                  dry = real(dry_number_density(col, lev), c_double)
+                  if (.not. (moist > 0.0_c_double .and. moist <= largest .and. dry > 0.0_c_double .and. dry <= largest)) &
+                     bad = .true.
+                  value = (host_value*moist)/dry
+               end if
+               if (.not. (value <= largest)) bad = .true.
+               converted(col, lev) = value
+            end do
+         end do
+      else
          return
       end if
-      if (duration_seconds <= 0.0_c_double) then
-         errmsg = 'CATChem contribution duration must be positive.'
-         errflg = 1
-         call discard_staged_output(handle)
-         return
-      end if
-      if (size(host_map) /= size(after_canonical, 3) .or. &
-          size(before_host, 1) /= size(after_canonical, 1) .or. &
-          size(before_host, 2) /= size(after_canonical, 2)) then
-         errmsg = 'CATChem contribution input extents do not match the registered species and grid.'
-         errflg = 1
-         call discard_staged_output(handle)
-         return
-      end if
+      ok = .not. bad
+   end subroutine catchem_ccpp_host_to_dry
 
-      ! Build the contribution separately so a failed conversion cannot leave a
-      ! partial tendency in the context.
-      allocate (after_host(size(before_host, 1), size(before_host, 2), size(before_host, 3)), &
-                contribution(size(after_canonical, 1), size(after_canonical, 2), size(after_canonical, 3)), stat=ierr)
-      if (ierr /= 0) then
-         errmsg = 'CATChem could not allocate temporary validated contribution storage.'
-         errflg = 1
-         call discard_staged_output(handle)
-         return
+   !> \brief Convert one value from CATChem's units to the host's.
+   !> \param value Value in CATChem's units: dry ppmv for a gas, dry ug kg-1 for an aerosol.
+   !> \param gas True for a gas.
+   !> \param amount_type The host's amount type for this constituent.
+   !> \param air_basis The host's air basis for this constituent.
+   !> \param molecular_weight_kg_mol Molecular weight, used for a gas held as a mass ratio.
+   !> \param host_density Moist-air mass density.
+   !> \param dry_density Dry-air mass density.
+   !> \param host_number_density Moist-air number density.
+   !> \param dry_number_density Dry-air number density.
+   !> \param converted The value in host units; zero on failure.
+   !> \param status CATCHEM_CONVERSION_OK on success.
+   subroutine canonical_to_host_value(value, gas, amount_type, air_basis, molecular_weight_kg_mol, host_density, &
+                                      dry_density, host_number_density, dry_number_density, converted, status)
+      real(c_double), intent(in) :: value, molecular_weight_kg_mol
+      logical, intent(in) :: gas
+      integer(c_int), intent(in) :: amount_type, air_basis
+      real(kind_phys), intent(in) :: host_density, dry_density, host_number_density, dry_number_density
+      real(c_double), intent(out) :: converted
+      integer(c_int), intent(out) :: status
+      real(c_double) :: dry_ratio
+      converted = 0.0_c_double
+      status = 1_c_int
+      if (gas) then
+         if (amount_type == CATCHEM_AMOUNT_MOLE_FRACTION) then
+            select case (air_basis)
+            case (CATCHEM_AIR_DRY)
+               converted = value
+               status = CATCHEM_CONVERSION_OK
+            case (CATCHEM_AIR_MOIST, CATCHEM_AIR_TOTAL_CONDENSATE)
+               if (.not. ieee_is_finite(real(host_number_density, c_double)) .or. &
+                   .not. ieee_is_finite(real(dry_number_density, c_double))) return
+               if (host_number_density <= 0.0_kind_phys .or. dry_number_density <= 0.0_kind_phys) return
+               converted = value*real(dry_number_density, c_double)/real(host_number_density, c_double)
+               if (ieee_is_finite(converted)) status = CATCHEM_CONVERSION_OK
+            end select
+         else if (amount_type == CATCHEM_AMOUNT_MASS_RATIO) then
+            call catchem_dry_ppmv_to_gas_mass_ratio(value, amount_type, molecular_weight_kg_mol, dry_ratio, status)
+            if (status == CATCHEM_CONVERSION_OK) then
+               call convert_dry_mass_ratio_to_host(dry_ratio, air_basis, host_density, dry_density, converted, status)
+            end if
+         end if
+      else if (amount_type == CATCHEM_AMOUNT_MASS_RATIO) then
+         dry_ratio = value*1.0e-9_c_double
+         call convert_dry_mass_ratio_to_host(dry_ratio, air_basis, host_density, dry_density, converted, status)
       end if
-      after_host = before_host
-      call catchem_ccpp_convert_to_host(handle, host_map, after_canonical, host_density, dry_density, &
-                                        host_number_density, dry_number_density, after_host, errmsg, errflg)
-      if (errflg /= 0) then
-         call discard_staged_output(handle)
-         return
+   end subroutine canonical_to_host_value
+
+   !> \brief Report whether the drivers' debug checks are on (environment variable CATCHEM_CCPP_DEBUG=1).
+   !! Off by default. On, every process's result is scanned for nonfinite values as it is produced, every
+   !! scheme joining a group checks the host constituents are still the ones the group was gathered from,
+   !! and the process drivers write their largest constituent change.
+   !> \return True when the debug checks are on.
+   logical function catchem_ccpp_debug()
+      character(len=8) :: switch
+      integer :: status
+      if (debug_switch == 0) then
+         call get_environment_variable('CATCHEM_CCPP_DEBUG', switch, status=status)
+         debug_switch = merge(2, 1, status == 0 .and. trim(switch) == '1')
       end if
+      catchem_ccpp_debug = debug_switch == 2
+   end function catchem_ccpp_debug
+
+   !> \brief Identify the mapped host constituents by their bits, to tell whether anything wrote them.
+   !> \param host Full host constituent array.
+   !> \param host_map One-based CCPP slot for each CATChem species.
+   !> \return A 64-bit checksum over the mapped values in storage order.
+   pure function host_checksum(host, host_map) result(checksum)
+      real(kind_phys), intent(in) :: host(:, :, :)
+      integer, intent(in) :: host_map(:)
+      integer(c_int64_t) :: checksum
+      integer :: i, col, lev, slot
+      checksum = 0_c_int64_t
       do i = 1, size(host_map)
          slot = host_map(i)
-         if (slot < 1 .or. slot > size(before_host, 3)) then
-            errmsg = 'CATChem contribution map contains an invalid CCPP slot.'
-            errflg = 1
-            call discard_staged_output(handle)
-            return
-         end if
-         do lev = 1, size(after_canonical, 2)
-            do col = 1, size(after_canonical, 1)
-               initial_value = real(before_host(col, lev, slot), c_double)
-               final_value = real(after_host(col, lev, slot), c_double)
-               if (.not. ieee_is_finite(initial_value)) then
-                  errmsg = 'CATChem before-state contains a nonfinite mapped host value.'
-                  errflg = 1
-                  call discard_staged_output(handle)
-                  return
-               end if
-               if (initial_value < 0.0_c_double) then
-                  errmsg = 'CATChem before-state contains a negative mapped concentration.'
-                  errflg = 1
-                  call discard_staged_output(handle)
-                  return
-               end if
-               if (duration_seconds < 1.0_c_double) then
-                  if (abs(final_value - initial_value) > huge(0.0_c_double)*duration_seconds) then
-                     errmsg = 'CATChem host-unit contribution would overflow.'
-                     errflg = 1
-                     call discard_staged_output(handle)
-                     return
-                  end if
-               end if
-               rate = (final_value - initial_value)/duration_seconds
-               if (.not. ieee_is_finite(rate)) then
-                  errmsg = 'CATChem host-unit contribution is nonfinite.'
-                  errflg = 1
-                  call discard_staged_output(handle)
-                  return
-               end if
-               contribution(col, lev, i) = rate
+         do lev = 1, size(host, 2)
+            do col = 1, size(host, 1)
+               checksum = ieor(ishftc(checksum, 7), transfer(real(host(col, lev, slot), c_double), 0_c_int64_t))
             end do
          end do
       end do
-      call catchem_ccpp_context_stage_tendency(handle, token, contribution, status)
-      if (status /= CATCHEM_CONTEXT_SUCCESS) then
-         call discard_staged_output(handle)
-         errmsg = 'CATChem context rejected the token-bound host tendency contribution.'
-         errflg = int(status)
-      end if
-   end subroutine
+   end function host_checksum
 
-   !> \brief Implements discard staged output for the CATChem CCPP boundary.
-   !> \param handle Argument used by discard_staged_output.
-   subroutine discard_staged_output(handle)
-      type(ccpp_context_handle), intent(in) :: handle
-      integer(c_int) :: ignored_status
-      call catchem_ccpp_context_cancel(handle, ignored_status)
-   end subroutine
-
-   !> \brief Implements catchem ccpp apply tendency for the CATChem CCPP boundary.
-   !> \param handle Argument used by catchem_ccpp_apply_tendency.
-   !> \param token Argument used by catchem_ccpp_apply_tendency.
-   !> \param duration_seconds Argument used by catchem_ccpp_apply_tendency.
-   !> \param host_map Argument used by catchem_ccpp_apply_tendency.
-   !> \param host_constituents Host constituent state updated atomically with its tendency contribution.
-   !> \param host_tendency Argument used by catchem_ccpp_apply_tendency.
-   !> \param errmsg Argument used by catchem_ccpp_apply_tendency.
-   !> \param errflg Argument used by catchem_ccpp_apply_tendency.
-   subroutine catchem_ccpp_apply_tendency(handle, token, duration_seconds, host_map, host_constituents, &
-                                          host_tendency, errmsg, errflg)
+   !> \brief Give a process scheme the constituents in CATChem's units, converting them once per suite group.
+   !! The first scheme of a group to call this gathers the host's mapped constituents into the context
+   !! (one conversion of every mapped value); every later scheme of the group gets the same storage, holding
+   !! what the earlier processes left. catchem_ccpp_group_publish, called by the group's closing scheme,
+   !! writes the result to the host. Nothing else may write the mapped host constituents in between: the
+   !! closing call refuses a host that changed.
+   !> \param handle Context owning the state.
+   !> \param token Token of the open host interval.
+   !> \param host_map One-based CCPP slot for each CATChem species.
+   !> \param host Full host constituent array: every column of the context, in one call.
+   !> \param host_density Moist-air mass density.
+   !> \param dry_density Dry-air mass density.
+   !> \param host_number_density Moist-air number density.
+   !> \param dry_number_density Dry-air number density.
+   !> \param state The group's constituents in CATChem's column, level, species order and units. Null on
+   !!        failure, and when join_only is set and no group is open.
+   !> \param errmsg Error detail on failure.
+   !> \param errflg Zero on success; nonzero on failure.
+   !> \param join_only When true, never open a group: only return the state of one already open. For a
+   !!        scheme that does not change the constituents, such as photolysis.
+   subroutine catchem_ccpp_group_state(handle, token, host_map, host, host_density, dry_density, host_number_density, &
+                                       dry_number_density, state, errmsg, errflg, join_only)
       type(ccpp_context_handle), intent(in) :: handle
       integer(c_int64_t), intent(in) :: token
-      real(c_double), intent(in) :: duration_seconds
+      integer, intent(in) :: host_map(:)
+      real(kind_phys), intent(in) :: host(:, :, :)
+      real(kind_phys), intent(in) :: host_density(:, :), dry_density(:, :)
+      real(kind_phys), intent(in) :: host_number_density(:, :), dry_number_density(:, :)
+      real(c_double), pointer, contiguous, intent(out) :: state(:, :, :)
+      character(len=*), intent(out) :: errmsg
+      integer, intent(out) :: errflg
+      logical, optional, intent(in) :: join_only
+      real(c_double), pointer, contiguous :: baseline(:, :, :), working(:, :, :), tendency(:, :, :), density(:, :, :)
+      integer(c_int64_t), pointer :: checksum
+      integer(c_int) :: status, ignored
+      logical :: already_open, joining
+      character(len=160) :: detail
+
+      errmsg = ''
+      errflg = 0
+      nullify (state)
+      joining = .false.
+      if (present(join_only)) joining = join_only
+      call catchem_ccpp_context_buffers(handle, baseline, working, tendency, status)
+      if (status == CATCHEM_CONTEXT_SUCCESS) call catchem_ccpp_context_group_buffers(handle, density, checksum, status)
+      if (status /= CATCHEM_CONTEXT_SUCCESS) then
+         errmsg = 'CATChem group exchange received an absent or stale context.'
+         errflg = int(status)
+         return
+      end if
+      ! The context holds one state for all of its columns, so a host that hands the group a block of
+      ! them cannot be served: refuse it before anything is opened.
+      if (size(host, 1) /= size(working, 1) .or. size(host, 2) /= size(working, 2)) then
+         ! Written to a buffer of its own: an internal write to a shorter errmsg would be a runtime error.
+         write (detail, '(a,i0,a,i0,a,i0,a,i0,a)') 'the host passed ', size(host, 1), ' columns by ', size(host, 2), &
+            ' levels and the context holds ', size(working, 1), ' by ', size(working, 2), '.'
+         errmsg = 'CATChem''s group exchange needs all of the context''s columns in one call: '//trim(detail)
+         errflg = 1
+         return
+      end if
+      if (size(host_map) /= size(working, 3)) then
+         errmsg = 'CATChem''s group exchange map does not match the context''s species.'
+         errflg = 1
+         return
+      end if
+      if (joining) then
+         call catchem_ccpp_context_group_is_open(handle, token, already_open, status)
+         if (status /= CATCHEM_CONTEXT_SUCCESS) then
+            errmsg = 'CATChem group exchange could not inspect the context.'
+            errflg = int(status)
+            return
+         end if
+         if (.not. already_open) return
+      else
+         call catchem_ccpp_context_group_begin(handle, token, already_open, status)
+         if (status /= CATCHEM_CONTEXT_SUCCESS) then
+            errmsg = 'CATChem cannot open a group exchange: the host interval is not open with this token, or a '// &
+                     'contribution or another interval''s group is pending.'
+            errflg = int(status)
+            return
+         end if
+      end if
+      if (already_open) then
+         if (catchem_ccpp_debug()) then
+            if (host_checksum(host, host_map) /= checksum) then
+               errmsg = 'CATChem''s host constituents changed between the group''s first scheme and this one; '// &
+                        'only CATChem''s schemes may write them inside a CATChem group.'
+               errflg = 1
+               return
+            end if
+         end if
+         state => working
+         return
+      end if
+
+      ! The group's one conversion of the host constituents to CATChem's units.
+      call catchem_ccpp_gather(handle, host_map, host, host_density, dry_density, host_number_density, &
+                               dry_number_density, working, errmsg, errflg)
+      if (errflg /= 0) then
+         call catchem_ccpp_context_group_end(handle, token, ignored)
+         return
+      end if
+      baseline = working
+      density(:, :, group_host_density) = real(host_density, c_double)
+      density(:, :, group_dry_density) = real(dry_density, c_double)
+      density(:, :, group_host_number_density) = real(host_number_density, c_double)
+      density(:, :, group_dry_number_density) = real(dry_number_density, c_double)
+      checksum = host_checksum(host, host_map)
+      state => working
+   end subroutine catchem_ccpp_group_state
+
+   !> \brief Write a group's result to the host: the closing call of a group exchange.
+   !! Every cell a process of the group changed is converted to host units and written, and the change is
+   !! added to the host's tendency array, so that array ends holding the group's whole increment. A cell no
+   !! process changed is not written, so it keeps its bits (a round trip through CATChem's units would not).
+   !! The publication is whole: a value that cannot be converted leaves the host untouched. With no group
+   !! open the call does nothing.
+   !> \param handle Context owning the state.
+   !> \param token Token of the open host interval.
+   !> \param host_map One-based CCPP slot for each CATChem species.
+   !> \param host_constituents Full host constituent array, updated on success.
+   !> \param host_tendency Host tendency array, which gains each written cell's increment.
+   !> \param published True when a group was open and its result is now in the host.
+   !> \param max_increment Largest absolute change written, in host units.
+   !> \param errmsg Error detail on failure.
+   !> \param errflg Zero on success; nonzero on failure.
+   subroutine catchem_ccpp_group_publish(handle, token, host_map, host_constituents, host_tendency, published, &
+                                         max_increment, errmsg, errflg)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
       integer, intent(in) :: host_map(:)
       real(kind_phys), intent(inout) :: host_constituents(:, :, :)
       real(kind_phys), intent(inout) :: host_tendency(:, :, :)
+      logical, intent(out) :: published
+      real(c_double), intent(out) :: max_increment
       character(len=*), intent(out) :: errmsg
       integer, intent(out) :: errflg
-      real(c_double), pointer, contiguous :: baseline(:, :, :), working(:, :, :), contribution(:, :, :)
-      real(c_double), allocatable :: mapped_tendency(:, :, :), mapped_constituents(:, :, :)
-      integer(c_int) :: status
-      integer :: i, col, lev, slot, ierr
-      real(c_double) :: current_value, added_value, increment
-      integer, allocatable :: mapped_indices(:)
+      real(c_double), pointer, contiguous :: baseline(:, :, :), working(:, :, :), candidate(:, :, :), density(:, :, :)
+      integer(c_int64_t), pointer :: checksum
+      type(CATChem_Manifest_Species_v1) :: d
+      character(len=512) :: name, standard_name, units
+      integer(c_int) :: status, cvt_status, amount_type, air_basis, ignored
+      integer :: i, col, lev, slot
+      real(c_double) :: value, converted, added
+      real(kind_phys) :: updated, increment
+      logical :: open, gas
 
       errmsg = ''
       errflg = 0
-      if (.not. ieee_is_finite(duration_seconds) .or. duration_seconds <= 0.0_c_double) then
-         errmsg = 'CATChem update interval duration must be finite and positive.'
-         errflg = 1
-         return
-      end if
-      call catchem_ccpp_context_get_mapping(handle, mapped_indices, status)
+      published = .false.
+      max_increment = 0.0_c_double
+      call catchem_ccpp_context_group_is_open(handle, token, open, status)
       if (status /= CATCHEM_CONTEXT_SUCCESS) then
-         errmsg = 'CATChem update interstitial has no registered constituent map.'
+         errmsg = 'CATChem''s closing scheme received an absent or stale context.'
          errflg = int(status)
          return
       end if
-      if (size(mapped_indices) /= size(host_map)) then
-         errmsg = 'CATChem update interstitial map extent differs from its context binding.'
-         errflg = 1
-         return
-      end if
-      if (any(mapped_indices /= host_map)) then
-         errmsg = 'CATChem update interstitial received a stale or mismatched map.'
-         errflg = 1
-         return
-      end if
-      call catchem_ccpp_context_buffers(handle, baseline, working, contribution, status)
+      if (.not. open) return
+      call catchem_ccpp_context_buffers(handle, baseline, working, candidate, status)
+      if (status == CATCHEM_CONTEXT_SUCCESS) call catchem_ccpp_context_group_buffers(handle, density, checksum, status)
       if (status /= CATCHEM_CONTEXT_SUCCESS) then
-         errmsg = 'CATChem update interstitial could not access its owned contribution.'
+         errmsg = 'CATChem''s closing scheme could not access the group''s state.'
          errflg = int(status)
          return
       end if
-      if (size(host_map) <= 0) then
-         errmsg = 'CATChem update interstitial requires at least one mapped species.'
+      ! From here the group ends whatever happens: a refused publication must not be joined by a later scheme.
+      call catchem_ccpp_context_group_end(handle, token, ignored)
+      if (size(host_map) /= size(working, 3) .or. size(host_map) <= 0) then
+         errmsg = 'CATChem''s closing scheme map does not match the context''s species.'
          errflg = 1
          return
       end if
-      if (size(host_tendency, 1) /= size(contribution, 1) .or. size(host_tendency, 2) /= size(contribution, 2) .or. &
-          size(host_tendency, 3) < maxval(host_map) .or. &
-          size(host_constituents, 1) /= size(contribution, 1) .or. &
-          size(host_constituents, 2) /= size(contribution, 2) .or. size(host_constituents, 3) < maxval(host_map)) then
-         errmsg = 'CATChem host state or tendency extents do not match the mapped contribution.'
+      if (any(host_map < 1) .or. maxval(host_map) > size(host_constituents, 3) .or. &
+          maxval(host_map) > size(host_tendency, 3)) then
+         errmsg = 'CATChem''s closing scheme map contains an invalid CCPP 1-based slot.'
          errflg = 1
          return
       end if
-      allocate (mapped_tendency(size(contribution, 1), size(contribution, 2), size(contribution, 3)), stat=ierr)
-      if (ierr /= 0) then
-         errmsg = 'CATChem could not allocate atomic tendency validation storage.'
+      if (size(host_constituents, 1) /= size(working, 1) .or. size(host_constituents, 2) /= size(working, 2) .or. &
+          size(host_tendency, 1) /= size(working, 1) .or. size(host_tendency, 2) /= size(working, 2)) then
+         errmsg = 'CATChem''s closing scheme needs all of the context''s columns in one call: the host state or '// &
+                  'tendency extents do not match the group''s state.'
          errflg = 1
          return
       end if
-      allocate (mapped_constituents(size(contribution, 1), size(contribution, 2), size(contribution, 3)), stat=ierr)
-      if (ierr /= 0) then
-         errmsg = 'CATChem could not allocate atomic constituent-state validation storage.'
+      if (host_checksum(host_constituents, host_map) /= checksum) then
+         errmsg = 'CATChem''s host constituents changed between the group''s first scheme and its closing scheme; '// &
+                  'only CATChem''s schemes may write them inside a CATChem group. Nothing was published.'
          errflg = 1
          return
       end if
+
+      ! First pass: convert and check every changed cell into the context's spare buffer. Nothing of the
+      ! host is written until every one has passed.
       do i = 1, size(host_map)
          slot = host_map(i)
-         if (slot <= 0 .or. slot > size(host_tendency, 3)) then
-            errmsg = 'CATChem update interstitial map has an invalid CCPP index.'
-            errflg = 1
+         call catchem_ccpp_context_species(handle, i, d, name, standard_name, units, status)
+         if (status /= CATCHEM_CONTEXT_SUCCESS) then
+            errmsg = 'CATChem''s closing scheme could not read species metadata.'
+            errflg = int(status)
             return
          end if
-         mapped_tendency(:, :, i) = real(host_tendency(:, :, slot), c_double)
-         if (any(.not. ieee_is_finite(mapped_tendency(:, :, i)))) then
-            errmsg = 'Mapped host tendency contains a nonfinite value; update was not applied.'
-            errflg = 1
-            return
-         end if
-         do lev = 1, size(contribution, 2)
-            do col = 1, size(contribution, 1)
-               current_value = mapped_tendency(col, lev, i)
-               if (abs(contribution(col, lev, i)) > huge(0.0_c_double)/duration_seconds) then
-                  errmsg = 'Tendency increment would overflow when scaled by the host interval.'
+         amount_type = int(d%amount_type, c_int)
+         air_basis = int(d%air_basis, c_int)
+         gas = btest(d%flags, 0)
+         do lev = 1, size(working, 2)
+            do col = 1, size(working, 1)
+               value = working(col, lev, i)
+               if (value == baseline(col, lev, i)) cycle
+               if (.not. ieee_is_finite(value)) then
+                  errmsg = 'CATChem output contains a nonfinite value: '//trim(name)
                   errflg = 1
                   return
                end if
-               increment = duration_seconds*contribution(col, lev, i)
-               if (abs(current_value) > huge(0.0_c_double) - abs(increment)) then
-                  errmsg = 'Mapped tendency addition would overflow; update was not applied.'
+               if (value < 0.0_c_double) then
+                  errmsg = 'CATChem output contains a negative value: '//trim(name)
                   errflg = 1
                   return
                end if
-               added_value = current_value + increment
-               if (.not. ieee_is_finite(added_value) .or. &
-                   abs(added_value) > real(huge(0.0_kind_phys), c_double)) then
-                  errmsg = 'Tendency addition is not representable in host precision; update was not applied.'
+               call canonical_to_host_value(value, gas, amount_type, air_basis, d%molecular_weight_kg_mol, &
+                                            real(density(col, lev, group_host_density), kind_phys), &
+                                            real(density(col, lev, group_dry_density), kind_phys), &
+                                            real(density(col, lev, group_host_number_density), kind_phys), &
+                                            real(density(col, lev, group_dry_number_density), kind_phys), &
+                                            converted, cvt_status)
+               if (cvt_status /= CATCHEM_CONVERSION_OK .or. .not. ieee_is_finite(converted)) then
+                  errmsg = 'CATChem output conversion failed for constituent '//trim(name)
                   errflg = 1
                   return
                end if
-               current_value = real(host_constituents(col, lev, slot), c_double)
-               if (.not. ieee_is_finite(current_value)) then
-                  errmsg = 'Mapped host constituent is nonfinite; update was not applied.'
+               if (converted > real(huge(0.0_kind_phys), c_double)) then
+                  errmsg = 'Converted host output exceeds the representable host kind: '//trim(name)
                   errflg = 1
                   return
                end if
-               added_value = current_value + increment
-               if (.not. ieee_is_finite(added_value) .or. &
-                   abs(added_value) > real(huge(0.0_kind_phys), c_double)) then
-                  errmsg = 'CATChem constituent update is not representable in host precision.'
+               added = real(host_tendency(col, lev, slot), c_double) + &
+                       (converted - real(host_constituents(col, lev, slot), c_double))
+               if (.not. ieee_is_finite(added) .or. abs(added) > real(huge(0.0_kind_phys), c_double)) then
+                  errmsg = 'CATChem''s increment is not representable in the host tendency: '//trim(name)
                   errflg = 1
                   return
                end if
-               ! Mixing ratios are physically nonnegative; a removal process can
-               ! drive a near-zero tracer slightly below zero through numerical
-               ! noise. Clamp to the physical floor so the updated host state
-               ! stays valid for the next process's before-state check.
-               if (added_value < 0.0_c_double) added_value = 0.0_c_double
-               mapped_constituents(col, lev, i) = added_value
+               candidate(col, lev, i) = converted
             end do
          end do
       end do
-      call catchem_ccpp_context_apply_tendency(handle, token, duration_seconds, mapped_tendency, status)
-      if (status /= CATCHEM_CONTEXT_SUCCESS) then
-         errmsg = 'CATChem tendency token is absent, stale, or already consumed.'
-         errflg = int(status)
-         return
-      end if
-      do i = 1, size(host_map)
-         host_tendency(:, :, host_map(i)) = real(mapped_tendency(:, :, i), kind_phys)
-         host_constituents(:, :, host_map(i)) = real(mapped_constituents(:, :, i), kind_phys)
-      end do
-   end subroutine
 
-   !> \brief Implements catchem ccpp cancel tendency for the CATChem CCPP boundary.
-   !> \param handle Argument used by catchem_ccpp_cancel_tendency.
-   !> \param token Argument used by catchem_ccpp_cancel_tendency.
-   !> \param errmsg Argument used by catchem_ccpp_cancel_tendency.
-   !> \param errflg Argument used by catchem_ccpp_cancel_tendency.
-   subroutine catchem_ccpp_cancel_tendency(handle, token, errmsg, errflg)
-      type(ccpp_context_handle), intent(in) :: handle
-      integer(c_int64_t), intent(in) :: token
-      character(len=*), intent(out) :: errmsg
-      integer, intent(out) :: errflg
-      integer(c_int) :: status
-      errmsg = ''
-      errflg = 0
-      call catchem_ccpp_context_cancel_tendency(handle, token, status)
-      if (status /= CATCHEM_CONTEXT_SUCCESS) then
-         errmsg = 'CATChem pending contribution could not be canceled for this token.'
-         errflg = int(status)
-      end if
-   end subroutine
+      ! Second pass: write the changed cells.
+      do i = 1, size(host_map)
+         slot = host_map(i)
+         do lev = 1, size(working, 2)
+            do col = 1, size(working, 1)
+               if (working(col, lev, i) == baseline(col, lev, i)) cycle
+               updated = real(candidate(col, lev, i), kind_phys)
+               increment = updated - host_constituents(col, lev, slot)
+               host_tendency(col, lev, slot) = host_tendency(col, lev, slot) + increment
+               host_constituents(col, lev, slot) = updated
+               max_increment = max(max_increment, abs(real(increment, c_double)))
+            end do
+         end do
+      end do
+      published = .true.
+   end subroutine catchem_ccpp_group_publish
 
    !> \brief Implements convert dry mass ratio to host for the CATChem CCPP boundary.
    !> \param dry_ratio Argument used by convert_dry_mass_ratio_to_host.
@@ -1220,12 +1322,14 @@ contains
    !> \param import_generation Identifier of the host input generation used.
    !> \param errmsg Error detail on failure.
    !> \param errflg Zero on success; nonzero on failure.
+   !> \param in_group True when staging is the state of an open group exchange (catchem_ccpp_group_state).
    subroutine catchem_ccpp_run_selected(handle, host_map, staging, interval_id, site, subcycle, process, &
                                         duration_seconds, operation_status, publication_eligible, import_generation, &
-                                        errmsg, errflg)
+                                        errmsg, errflg, in_group)
       type(ccpp_context_handle), intent(in) :: handle
       integer, intent(in) :: host_map(:), subcycle
       real(c_double), intent(inout), target, contiguous :: staging(:, :, :)
+      logical, optional, intent(in) :: in_group
       integer(c_int64_t), intent(in) :: interval_id
       character(len=*), intent(in) :: site, process
       real(c_double), intent(in) :: duration_seconds
@@ -1238,9 +1342,12 @@ contains
       integer(c_int) :: status
       integer, allocatable :: registered_map(:)
       integer :: i, j
+      logical :: on_group_state
 
       errmsg = ''
       errflg = 0
+      on_group_state = .false.
+      if (present(in_group)) on_group_state = in_group
       operation_status = 0_c_int
       publication_eligible = .false.
       import_generation = 0_c_int64_t
@@ -1307,6 +1414,19 @@ contains
       if (.not. publication_eligible) then
          errmsg = 'CATChem selected dispatch did not produce a publishable result.'
          errflg = 1
+         return
+      end if
+      if (on_group_state) then
+         ! The result is already in the group's state, and the group's closing scheme checks every value it
+         ! converts. Scanning here as well is the debug option: it names the process that produced the value.
+         if (catchem_ccpp_debug()) then
+            if (any(.not. ieee_is_finite(staging))) then
+               errmsg = 'CATChem process '//trim(process)//' left a nonfinite value in the group''s state.'
+               errflg = 1
+               return
+            end if
+         end if
+         call write_met_ledger_end(process, interval_id, subcycle, duration_seconds)
          return
       end if
       if (any(.not. ieee_is_finite(staging))) then

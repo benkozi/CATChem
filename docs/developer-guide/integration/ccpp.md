@@ -23,9 +23,10 @@ them in two separate groups: `catchem1` for surface emissions/removal after `phy
 `catchem2` for photolysis and chemistry after `phys_ts`. The test-only SCM host calls those
 groups at the corresponding integration points and synchronizes its constituent array between
 them. `_ps` suites intentionally change the `phys_ps` surface forcing while reusing the same
-CATChem groups and process drivers. Apply each staged concentration tendency immediately after
-its process. Runtime-disabled processes return without importing fields, and a tendency update
-with no staged contribution is a no-op.
+CATChem groups and process drivers. `catchem_apply_tendency` closes a group's exchange: list it
+once as the last scheme of a group (one unit conversion per group), or after every process as the
+test SDFs do (one per process). Runtime-disabled processes return without importing fields, and a
+closing scheme with no exchange open is a no-op.
 Each suite lists `catchem_ccpp` once: CCPP calls its timestep initializer and finalizer around
 the complete suite interval, so another entry would open the same CATChem interval a second time.
 
@@ -84,12 +85,20 @@ and the [constituent conformance manifest](https://github.com/bbakernoaa/CATChem
 
 ## State updates, clocks and rate dependencies
 
-For a concentration-changing process, CATChem computes a candidate state and stages the
-interval-average tendency. It does not advance or overwrite host prognostic constituents.
-The host applies each staged tendency once at its chosen interstitial update boundary;
-later schemes then read the resulting host array. The shared interval token, subcycle and
-site distinguish invocations and prevent duplicate application. The host's clock remains
-authoritative; duration is passed in seconds for every call and is not advanced by CATChem.
+Concentration-changing processes work on one context-local state in CATChem's units. The
+first process scheme of a suite group converts the host's mapped constituents once; the later
+schemes of the group run on what the earlier ones left; `catchem_apply_tendency`, the group's
+closing scheme, converts the cells a process changed back to host units, writes them to the
+host's constituent array and adds the increment to the host's tendency array. A cell no
+process changed is not written. The publication is whole: a negative, nonfinite or
+unconvertible result leaves the host untouched. Nothing but CATChem's schemes may write the
+mapped constituents between a group's first scheme and its closing scheme (a changed host is
+refused), a group must be called with all of the context's columns at once, and an interval
+does not close over a group left without its closing scheme. `CATCHEM_CCPP_DEBUG=1` adds a
+per-process nonfinite scan, a host check at every scheme and the per-process
+`<process>_constituent_max_abs_delta` signal. The shared interval token, subcycle and site
+distinguish invocations. The host's clock remains authoritative; duration is passed in
+seconds for every call and is not advanced by CATChem.
 
 Photolysis writes context-local derived-rate products. GasChem requiring photolysis checks
 that rates are present and fresh for the current context/time; stale or absent rates fail

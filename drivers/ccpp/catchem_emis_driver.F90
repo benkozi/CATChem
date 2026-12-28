@@ -5,8 +5,9 @@
 !! The NUOPC cap applies the fields of the emission configuration (processes/extemis and the emission map)
 !! to the tracers before the processes run. This scheme does the same under CCPP: the host hands its emission
 !! fields over as one list (catchem_emis_list), the scheme walks the emission map, finds each field by name
-!! and calls the drivers' shared emission step (catchem_emis_apply_mod) on the staged constituents. The
-!! result leaves as a tendency, as every CATChem process scheme's does, for catchem_apply_tendency to apply.
+!! and calls the drivers' shared emission step (catchem_emis_apply_mod) on the suite group's constituents in
+!! CATChem's units (catchem_ccpp_group_state). The result stays in that state for the group's next scheme, as
+!! every CATChem process scheme's does, and catchem_apply_tendency writes it to the host when the group closes.
 !!
 !! A field is read where the host keeps it; it may have one level or the model's. Level 1 is the surface.
 module catchem_emis_driver
@@ -19,7 +20,7 @@ module catchem_emis_driver
                                    catchem_ccpp_context_set_mapping, catchem_ccpp_context_get_mapping, &
                                    catchem_ccpp_context_model
    use catchem_ccpp_adapter, only: catchem_ccpp_register_constituents, catchem_ccpp_build_mapping, &
-                                   catchem_ccpp_gather, catchem_ccpp_stage_tendency
+                                   catchem_ccpp_group_state
    use catchem_ccpp_conversion, only: catchem_gfs_density_state
    use catchem_settling_driver, only: settling_relative_humidity
    use catchem_emis_apply_mod, only: catchem_emis_rule_t, catchem_emis_target_t
@@ -150,7 +151,8 @@ contains
       type(catchem_emis_rule_t) :: rule
       type(catchem_emis_target_t), allocatable :: targets(:)
       integer, allocatable :: host_to_catchem(:)
-      real(c_double), allocatable :: staging(:, :, :), work(:, :), delp(:, :), rh(:, :)
+      real(c_double), pointer, contiguous :: staging(:, :, :)
+      real(c_double), allocatable :: work(:, :), delp(:, :), rh(:, :)
       real(c_double), allocatable :: pblh_c(:), lon_c(:), lat_c(:)
       real(kind_phys), allocatable :: host_density(:, :), dry_density(:, :), host_number_density(:, :), &
                                       dry_number_density(:, :), rh_host(:, :)
@@ -160,7 +162,7 @@ contains
       character(len=CATCHEM_EMIS_NAME_LEN) :: category, field, units
       character(len=512) :: warning, mie_msg
       integer(c_int) :: status, conversion_status, rh_status
-      integer :: ncol, nz, nspec, icat, ifield, ntarget, mie_rc, fields_applied
+      integer :: ncol, nz, nspec, icat, ifield, ntarget, mie_rc
       logical :: active
 
       handle%id = context_id
@@ -222,13 +224,13 @@ contains
       lat_c = real(latitude, c_double)
 
       ! The mapped constituents in CATChem's units (gases ppmv, aerosols ug/kg, both of dry air): the array a
-      ! process scheme hands the core, and the tracer array of the shared emission step.
-      allocate (staging(ncol, nz, nspec))
-      call catchem_ccpp_gather(handle, host_to_catchem, constituents, host_density, dry_density, &
-                               host_number_density, dry_number_density, staging, errmsg, errflg)
+      ! process scheme hands the core, and the tracer array of the shared emission step. It is the state of
+      ! the suite group's exchange: converted from the host by the group's first process scheme (this one,
+      ! where the emissions lead the group), and written to the host by the group's closing scheme.
+      call catchem_ccpp_group_state(handle, interval_token, host_to_catchem, constituents, host_density, dry_density, &
+                                    host_number_density, dry_number_density, staging, errmsg, errflg)
       if (errflg /= 0) return
 
-      fields_applied = 0
       do icat = 1, catchem_emis_core_category_count(model%cpp_core_ptr)
          call catchem_emis_core_category(model%cpp_core_ptr, icat, category, active)
          if (.not. active) cycle
@@ -272,15 +274,8 @@ contains
                warnings_written = warnings_written + 1
                write (output_unit, '(a,a)') 'CATCHEM_EMISSION warning: ', trim(warning)
             end if
-            fields_applied = fields_applied + 1
          end do
       end do
-      if (fields_applied == 0) return
-
-      ! Save the result as a tendency for the host update scheme to apply.
-      call catchem_ccpp_stage_tendency(handle, interval_token, 'extemis', real(duration_seconds, c_double), &
-                                       host_to_catchem, constituents, staging, host_density, dry_density, &
-                                       host_number_density, dry_number_density, errmsg, errflg)
    end subroutine catchem_emis_driver_run
 
    !> \brief Release what the emission scheme holds for its host context.

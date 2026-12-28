@@ -14,6 +14,8 @@ module catchem_ccpp_context
                                        ccpp_context_apply_tendency_registry => ccpp_context_apply_tendency, &
                                        ccpp_context_cancel_tendency_registry => ccpp_context_cancel_tendency, &
                                        ccpp_context_tendency_pending_registry => ccpp_context_tendency_pending, &
+                                       ccpp_context_group_begin, ccpp_context_group_end, ccpp_context_group_is_open, &
+                                       ccpp_context_group_buffers, CCPP_CTX_GROUP_DENSITIES, &
                                 CCPP_CTX_OK, CCPP_CTX_ABSENT, CCPP_CTX_STALE, CCPP_CTX_EXHAUSTED, CCPP_CTX_INVALID, CCPP_CTX_PENDING
    implicit none
    private
@@ -39,6 +41,9 @@ module catchem_ccpp_context
    public :: catchem_ccpp_context_stage_tendency, catchem_ccpp_context_apply_tendency
    public :: catchem_ccpp_context_cancel_tendency
    public :: catchem_ccpp_context_tendency_pending
+   public :: catchem_ccpp_context_group_begin, catchem_ccpp_context_group_end
+   public :: catchem_ccpp_context_group_is_open, catchem_ccpp_context_group_buffers
+   public :: CATCHEM_CONTEXT_GROUP_DENSITIES
 
    integer(c_int), parameter :: CATCHEM_CONTEXT_SUCCESS = CCPP_CTX_OK
    integer(c_int), parameter :: CATCHEM_CONTEXT_ABSENT = CCPP_CTX_ABSENT
@@ -46,6 +51,9 @@ module catchem_ccpp_context
    integer(c_int), parameter :: CATCHEM_CONTEXT_EXHAUSTED = CCPP_CTX_EXHAUSTED
    integer(c_int), parameter :: CATCHEM_CONTEXT_INVALID = CCPP_CTX_INVALID
    integer(c_int), parameter :: CATCHEM_CONTEXT_PENDING = CCPP_CTX_PENDING
+   !> The densities a group exchange keeps, in this order along the buffer's third dimension: moist-air mass
+   !! density, dry-air mass density, moist-air number density, dry-air number density.
+   integer, parameter :: CATCHEM_CONTEXT_GROUP_DENSITIES = CCPP_CTX_GROUP_DENSITIES
    !> Physical restart is unavailable until a complete solver and interval checkpoint exists.
    integer(c_int), parameter :: CATCHEM_CCPP_PHYSICAL_RESTART_SUPPORTED = 0_c_int
    !> Separate Core locks do not serialize process-global science libraries across contexts.
@@ -359,5 +367,55 @@ contains
       integer(c_int64_t), intent(in) :: token
       integer(c_int), intent(out) :: status
       call ccpp_context_cancel_tendency_registry(handle, token, status)
+   end subroutine
+
+   !> Open the group exchange of a host interval, or join the one already open.
+   !> \param handle Context handle.
+   !> \param token Token of the open host interval.
+   !> \param already_open True when the group was open before this call.
+   !> \param status Context status.
+   subroutine catchem_ccpp_context_group_begin(handle, token, already_open, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      logical, intent(out) :: already_open
+      integer(c_int), intent(out) :: status
+      call ccpp_context_group_begin(handle, token, already_open, status)
+   end subroutine
+
+   !> End the group exchange of a host interval; ending when none is open succeeds.
+   !> \param handle Context handle.
+   !> \param token Token the group was opened with.
+   !> \param status Context status.
+   subroutine catchem_ccpp_context_group_end(handle, token, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      integer(c_int), intent(out) :: status
+      call ccpp_context_group_end(handle, token, status)
+   end subroutine
+
+   !> Report whether a group exchange of this token is open.
+   !> \param handle Context handle.
+   !> \param token Host interval token.
+   !> \param open True when a group opened with this token has not ended.
+   !> \param status Context status.
+   subroutine catchem_ccpp_context_group_is_open(handle, token, open, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      logical, intent(out) :: open
+      integer(c_int), intent(out) :: status
+      call ccpp_context_group_is_open(handle, token, open, status)
+   end subroutine
+
+   !> Return what a group exchange keeps beside the three exchange buffers.
+   !> \param handle Context handle.
+   !> \param density The densities the group was gathered with (column, level, kind).
+   !> \param checksum What identifies the host constituents the group was gathered from.
+   !> \param status Context status.
+   subroutine catchem_ccpp_context_group_buffers(handle, density, checksum, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      real(c_double), pointer, contiguous, intent(out) :: density(:, :, :)
+      integer(c_int64_t), pointer, intent(out) :: checksum
+      integer(c_int), intent(out) :: status
+      call ccpp_context_group_buffers(handle, density, checksum, status)
    end subroutine
 end module catchem_ccpp_context

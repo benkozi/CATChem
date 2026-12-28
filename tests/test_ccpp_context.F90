@@ -7,7 +7,9 @@ program test_ccpp_context
    implicit none
    type(ccpp_context_handle) :: a, b, c, stale
    integer(c_int) :: status
-   logical :: tendency_pending
+   logical :: tendency_pending, group_was_open, group_open
+   real(c_double), pointer, contiguous :: group_density(:, :, :)
+   integer(c_int64_t), pointer :: group_checksum
    real(c_double), allocatable, target :: state_a(:, :, :), state_b(:, :, :), candidate(:, :, :)
    real(c_double), allocatable :: contribution(:, :, :), shared_tendency(:, :, :)
    integer, allocatable :: reverse_indices(:)
@@ -168,6 +170,48 @@ program test_ccpp_context
    call ccpp_context_close_interval(a, 12_c_int64_t, status)
    errflg = int(status)
    call require(errflg == 0, 'close canceled host-owned interval')
+
+   ! A group exchange lives inside one open interval: its first scheme opens it, later schemes join it,
+   ! its closing scheme ends it, and the interval does not close over it.
+   call ccpp_context_group_begin(a, 13_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_PENDING .and. .not. group_was_open, 'a group does not open outside an interval')
+   call ccpp_context_open_interval(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_OK, 'open the interval of the group cases')
+   call ccpp_context_group_is_open(a, 13_c_int64_t, group_open, status)
+   call require(status == CCPP_CTX_OK .and. .not. group_open, 'an interval opens with no group')
+   call ccpp_context_group_end(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_OK, 'ending with no group open succeeds')
+   call ccpp_context_group_begin(a, 12_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_PENDING, 'a group does not open with another interval''s token')
+   call ccpp_context_group_begin(a, 13_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_OK .and. .not. group_was_open, 'the first scheme opens the group')
+   call ccpp_context_group_begin(a, 13_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_OK .and. group_was_open, 'a later scheme joins the open group')
+   call ccpp_context_group_is_open(a, 13_c_int64_t, group_open, status)
+   call require(status == CCPP_CTX_OK .and. group_open, 'the group reports open')
+   call ccpp_context_group_is_open(a, 12_c_int64_t, group_open, status)
+   call require(status == CCPP_CTX_OK .and. .not. group_open, 'but not under another token')
+   call ccpp_context_group_buffers(a, group_density, group_checksum, status)
+   call require(status == CCPP_CTX_OK .and. associated(group_density) .and. associated(group_checksum), &
+      'the group has density and checksum storage')
+   call require(all(shape(group_density) == [2, 3, CCPP_CTX_GROUP_DENSITIES]), &
+      'the group keeps four densities per column and level')
+   call ccpp_context_close_interval(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_PENDING, 'the interval does not close over an open group')
+   call ccpp_context_group_end(a, 12_c_int64_t, status)
+   call require(status == CCPP_CTX_PENDING, 'another token does not end the group')
+   call ccpp_context_group_end(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_OK, 'the closing scheme ends the group')
+   call ccpp_context_group_is_open(a, 13_c_int64_t, group_open, status)
+   call require(status == CCPP_CTX_OK .and. .not. group_open, 'the ended group is closed')
+   call ccpp_context_group_begin(a, 13_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_OK .and. .not. group_was_open, 'a second group opens in the same interval')
+   call ccpp_context_group_end(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_OK, 'and ends')
+   call ccpp_context_close_interval(a, 13_c_int64_t, status)
+   call require(status == CCPP_CTX_OK, 'the interval closes once its groups have ended')
+   call ccpp_context_group_begin(stale, 13_c_int64_t, group_was_open, status)
+   call require(status == CCPP_CTX_STALE, 'a stale handle opens no group')
 
    call ccpp_context_bind_manifest(a, 'CATChem_nuopc_lifecycle_config.yml', status)
    call require(status == CCPP_CTX_OK, 'immutable mechanism manifest binding')

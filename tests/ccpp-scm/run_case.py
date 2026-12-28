@@ -241,7 +241,7 @@ def run_step(name: str, command: list[str], cwd: Path, log_path: Path, env: dict
                      "CATCHEM_ACCEPTANCE_NO3_PPMV", "CATCHEM_ACCEPTANCE_O3_PPMV",
                      "CATCHEM_ACCEPTANCE_O3_USE_SCM_PROFILE",
                      "CATCHEM_ACCEPTANCE_FAIL_AFTER_PROCESS", "CATCHEM_BOUNDARY_LEDGER",
-                     "CATCHEM_MET_LEDGER"):
+                     "CATCHEM_MET_LEDGER", "CATCHEM_CCPP_DEBUG"):
             value = env.get(env_name)
             if value:
                 if env_name == "CATCHEM_ACCEPTANCE_O3_PPMV" and not (
@@ -809,6 +809,9 @@ def run_case(args: argparse.Namespace) -> None:
     if not catchem_config.is_file():
         raise RuntimeError(f"CATChem species configuration is missing: {catchem_config}")
     env["CATCHEM_CONFIG"] = str(catchem_config)
+    # The per-process <process>_constituent_max_abs_delta signals this harness reads are the drivers' debug
+    # output: they need a copy of the constituents around every process, which a production run does not make.
+    env["CATCHEM_CCPP_DEBUG"] = "1"
     if args.emit_boundary_ledger:
         env["CATCHEM_BOUNDARY_LEDGER"] = "1"
     else:

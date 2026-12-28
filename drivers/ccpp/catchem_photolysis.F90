@@ -12,7 +12,7 @@ module catchem_photolysis_driver
    use catchem_ccpp_adapter, only: catchem_ccpp_process_is_active, &
                                     catchem_ccpp_register_constituents, catchem_ccpp_build_mapping, &
                                    catchem_ccpp_begin_import, catchem_ccpp_bind_met_2d, catchem_ccpp_bind_met_3d, &
-                         catchem_ccpp_bind_met_vertical, catchem_ccpp_gather, catchem_ccpp_run_selected, catchem_ccpp_stage_tendency
+                         catchem_ccpp_bind_met_vertical, catchem_ccpp_gather, catchem_ccpp_run_selected, catchem_ccpp_group_state
    use catchem_ccpp_conversion, only: catchem_gfs_density_state
    implicit none
    private
@@ -135,7 +135,8 @@ contains
       integer, intent(out) :: errflg
       type(ccpp_context_handle) :: handle
       integer, allocatable :: host_to_catchem(:)
-      real(c_double), allocatable :: staging(:, :, :), initial_staging(:, :, :)
+      real(c_double), pointer, contiguous :: staging(:, :, :)
+      real(c_double), allocatable, target :: local_staging(:, :, :)
       real(kind_phys), allocatable :: host_density(:, :), dry_density(:, :), host_number_density(:, :), &
                                       dry_number_density(:, :)
       real(kind_phys), allocatable :: cloud_fraction_layer(:, :)
@@ -151,7 +152,7 @@ contains
       integer(c_int) :: effective_subcycle
       integer(c_int64_t) :: effective_subcycle_wide
       real(kind_phys) :: invocation_duration
-      logical :: publication_eligible
+      logical :: publication_eligible, in_group
       integer :: diagnostic_status, diagnostic_index, rate_count
       real(c_double) :: rate_maximum
       logical :: process_active
@@ -273,14 +274,23 @@ contains
       if (errflg /= 0) return
       call catchem_ccpp_bind_met_2d(handle, 'Z0', z0_meters, errmsg, errflg)
       if (errflg /= 0) return
-      allocate (staging(size(constituents, 1), size(constituents, 2), size(host_to_catchem)))
-      ! Gather the complete mapped constituent state into CATChem staging arrays.
-      call catchem_ccpp_gather(handle, host_to_catchem, constituents, host_density, dry_density, &
-                               host_number_density, dry_number_density, staging, errmsg, errflg)
+      ! Photolysis changes no constituent, so it never opens a group exchange. It reads the state of one that
+      ! is open (what the group's earlier processes left); with none open it converts the host's constituents
+      ! for itself.
+      call catchem_ccpp_group_state(handle, interval_token, host_to_catchem, constituents, host_density, dry_density, &
+                                    host_number_density, dry_number_density, staging, errmsg, errflg, join_only=.true.)
       if (errflg /= 0) return
-      initial_staging = staging
+      in_group = associated(staging)
+      if (.not. in_group) then
+         allocate (local_staging(size(constituents, 1), size(constituents, 2), size(host_to_catchem)))
+         call catchem_ccpp_gather(handle, host_to_catchem, constituents, host_density, dry_density, &
+                                  host_number_density, dry_number_density, local_staging, errmsg, errflg)
+         if (errflg /= 0) return
+         staging => local_staging
+      end if
       call catchem_ccpp_run_selected(handle, host_to_catchem, staging, interval_id, site, int(effective_subcycle), 'photolysis', &
-                     real(invocation_duration, c_double), operation_status, publication_eligible, import_generation, errmsg, errflg)
+                                     real(invocation_duration, c_double), operation_status, publication_eligible, &
+                                     import_generation, errmsg, errflg, in_group=in_group)
       if (errflg /= 0) return
       call catchem_ccpp_context_model(handle, model, operation_status)
       if (operation_status /= 0_c_int .or. .not. associated(model)) then

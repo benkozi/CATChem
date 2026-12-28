@@ -11,8 +11,8 @@ module catchem_wetdep_driver
    use catchem_ccpp_adapter, only: catchem_ccpp_process_is_active, &
                                     catchem_ccpp_register_constituents, catchem_ccpp_build_mapping, &
                                    catchem_ccpp_begin_import, catchem_ccpp_bind_met_2d, catchem_ccpp_bind_met_3d, &
-                                   catchem_ccpp_bind_met_vertical, catchem_ccpp_gather, catchem_ccpp_run_selected, &
-                                   catchem_ccpp_stage_tendency
+                                   catchem_ccpp_bind_met_vertical, catchem_ccpp_group_state, catchem_ccpp_run_selected, &
+                                   catchem_ccpp_debug
    use catchem_ccpp_conversion, only: catchem_gfs_density_state
    implicit none
    private
@@ -134,7 +134,7 @@ contains
       integer, intent(out) :: errflg
       type(ccpp_context_handle) :: handle
       integer, allocatable :: host_to_catchem(:)
-      real(c_double), allocatable :: staging(:, :, :)
+      real(c_double), pointer, contiguous :: staging(:, :, :)
       real(c_double), allocatable :: initial_staging(:, :, :)
       real(kind_phys), allocatable :: integer_mask_as_real(:)
       real(kind_phys), allocatable :: ginoux_surface_moisture(:)
@@ -353,22 +353,18 @@ contains
          call catchem_ccpp_bind_met_2d(handle, 'SSM', ginoux_surface_moisture, errmsg, errflg)
          if (errflg /= 0) return
       end if
-      allocate (staging(size(constituents, 1), size(constituents, 2), size(host_to_catchem)), &
-                initial_staging(size(constituents, 1), size(constituents, 2), size(host_to_catchem)))
-      ! Gather the complete mapped constituent state into CATChem staging arrays.
-      call catchem_ccpp_gather(handle, host_to_catchem, constituents, host_density, dry_density, &
-                               host_number_density, dry_number_density, staging, errmsg, errflg)
+      ! The group's constituents in CATChem's units: converted from the host by the group's first process
+      ! scheme, left in the context for its next one, written to the host by the group's closing scheme.
+      call catchem_ccpp_group_state(handle, interval_token, host_to_catchem, constituents, host_density, dry_density, &
+                                    host_number_density, dry_number_density, staging, errmsg, errflg)
       if (errflg /= 0) return
-      initial_staging = staging
+      if (catchem_ccpp_debug()) initial_staging = staging
       call catchem_ccpp_run_selected(handle, host_to_catchem, staging, interval_id, site, int(subcycle), 'wetdep', &
-                        real(duration_seconds, c_double), operation_status, publication_eligible, import_generation, errmsg, errflg)
+                                     real(duration_seconds, c_double), operation_status, publication_eligible, import_generation, &
+                                     errmsg, errflg, in_group=.true.)
       if (errflg /= 0) return
-      write (output_unit, '(a,es24.16)') 'CATCHEM_SIGNAL name=wetdep_constituent_max_abs_delta VALUE=', &
-         maxval(abs(staging - initial_staging))
-      ! Save the process result as a tendency for the host update scheme to apply.
-      call catchem_ccpp_stage_tendency(handle, interval_token, 'wetdep', real(duration_seconds, c_double), &
-                       host_to_catchem, constituents, staging, host_density, dry_density, host_number_density, dry_number_density, &
-                                       errmsg, errflg)
+      if (catchem_ccpp_debug()) write (output_unit, '(a,es24.16)') &
+         'CATCHEM_SIGNAL name=wetdep_constituent_max_abs_delta VALUE=', maxval(abs(staging - initial_staging))
       if (errflg == 0) write (output_unit, '(a)') 'CATCHEM_SELECTED_PROCESS=wetdep EXECUTIONS=1'
       if (errflg == 0) write (output_unit, '(a,a,a,i0,a,i0,a,es24.16)') &
          'CATCHEM_INVOCATION process=', 'wetdep', ' interval=', interval_id, ' subcycle=', subcycle, &

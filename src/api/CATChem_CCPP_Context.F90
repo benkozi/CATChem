@@ -36,6 +36,14 @@ module CATChem_Context_Registry
       integer :: ncol = 0, nlev = 0
       real(c_double), allocatable :: baseline(:,:,:), working(:,:,:), tendency(:,:,:)
       integer, allocatable :: host_species_index(:)
+      !> A group exchange is open: the working buffer holds the constituents in CATChem's units for
+      !! every scheme of one suite group, from the group's first process scheme to its closing scheme.
+      logical :: group_open = .false.
+      integer(c_int64_t) :: group_token = 0_c_int64_t
+      !> What identifies the host constituents the open group was gathered from.
+      integer(c_int64_t) :: group_checksum = 0_c_int64_t
+      !> The densities the group was gathered with (column, level, kind), kept for the conversion back.
+      real(c_double), allocatable :: group_density(:,:,:)
    end type
    type(context_slot), target, save :: slots(max_contexts)
 
@@ -66,6 +74,10 @@ module CATChem_Context_Registry
    public :: ccpp_context_set_species_map, ccpp_context_get_species_map, ccpp_context_clear_species_map
    public :: ccpp_context_stage_tendency, ccpp_context_apply_tendency, ccpp_context_cancel_tendency
    public :: ccpp_context_tendency_pending
+   public :: ccpp_context_group_begin, ccpp_context_group_end, ccpp_context_group_is_open
+   public :: ccpp_context_group_buffers
+   !> The densities a group keeps: the third extent of the buffer ccpp_context_group_buffers returns.
+   integer, parameter, public :: CCPP_CTX_GROUP_DENSITIES = 4
 #ifdef CATCHEM_CONTEXT_TESTING
    public :: ccpp_context_exhaust_generations_for_test
 #endif
@@ -167,22 +179,26 @@ contains
          slots(i)%interval_open = .false.
          slots(i)%interval_token = 0_c_int64_t
          slots(i)%contribution_token = 0_c_int64_t
+         slots(i)%group_open = .false.
+         slots(i)%group_token = 0_c_int64_t
+         slots(i)%group_checksum = 0_c_int64_t
          slots(i)%manifest_bound = .false.
          slots(i)%config_path = ''
          if (allocated(slots(i)%manifest_fingerprint)) deallocate(slots(i)%manifest_fingerprint)
          slots(i)%ncol = ncol
          slots(i)%nlev = nlev
          allocate(slots(i)%baseline(ncol,nlev,nspec), slots(i)%working(ncol,nlev,nspec), &
-            slots(i)%tendency(ncol,nlev,nspec), stat=ierr)
+            slots(i)%tendency(ncol,nlev,nspec), slots(i)%group_density(ncol,nlev,CCPP_CTX_GROUP_DENSITIES), stat=ierr)
          if (ierr /= 0) then
             slots(i)%occupied = .false.
-            deallocate(slots(i)%baseline, slots(i)%working, slots(i)%tendency, stat=ierr)
+            deallocate(slots(i)%baseline, slots(i)%working, slots(i)%tendency, slots(i)%group_density, stat=ierr)
             status = CCPP_CTX_EXHAUSTED
             return
          end if
          slots(i)%baseline = 0.0_c_double
          slots(i)%working = 0.0_c_double
          slots(i)%tendency = 0.0_c_double
+         slots(i)%group_density = 0.0_c_double
          handle%id = int(i,c_int)
          handle%generation = slots(i)%generation
          status = CCPP_CTX_OK
@@ -239,7 +255,11 @@ contains
       if (allocated(slots(i)%baseline)) deallocate(slots(i)%baseline)
       if (allocated(slots(i)%working)) deallocate(slots(i)%working)
       if (allocated(slots(i)%tendency)) deallocate(slots(i)%tendency)
+      if (allocated(slots(i)%group_density)) deallocate(slots(i)%group_density)
       if (allocated(slots(i)%host_species_index)) deallocate(slots(i)%host_species_index)
+      slots(i)%group_open = .false.
+      slots(i)%group_token = 0_c_int64_t
+      slots(i)%group_checksum = 0_c_int64_t
       slots(i)%publication_pending = .false.
       slots(i)%contribution_pending = .false.
       slots(i)%interval_open = .false.
@@ -498,7 +518,7 @@ contains
          status = CCPP_CTX_OK
          return
       end if
-      if (token /= slots(i)%interval_token .or. slots(i)%contribution_pending) then
+      if (token /= slots(i)%interval_token .or. slots(i)%contribution_pending .or. slots(i)%group_open) then
          status = CCPP_CTX_PENDING
          return
       end if
@@ -816,6 +836,109 @@ contains
       host_tendency = candidate
       slots(i)%contribution_token = 0_c_int64_t
       slots(i)%contribution_pending = .false.
+      status = CCPP_CTX_OK
+   end subroutine
+
+   !> \brief Open the group exchange of an interval, or join the one already open.
+   !! The first process scheme of a suite group opens it and fills the working buffer; the group's other
+   !! schemes join it and run on that buffer; the group's closing scheme ends it.
+   !> \param handle Context handle.
+   !> \param token Token of the open interval.
+   !> \param already_open True when a group of this token was open before the call.
+   !> \param status CCPP_CTX_PENDING when the interval is not open with this token, a tendency
+   !!        contribution is pending, or a group of another token is open.
+   subroutine ccpp_context_group_begin(handle, token, already_open, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      logical, intent(out) :: already_open
+      integer(c_int), intent(out) :: status
+      type(registry_guard) :: guard
+      integer :: i
+      call guard%acquire()
+      already_open = .false.
+      i = checked_slot(handle)
+      status = CCPP_CTX_STALE
+      if (i == 0) return
+      if (token <= 0_c_int64_t .or. .not. slots(i)%interval_open .or. token /= slots(i)%interval_token .or. &
+         slots(i)%contribution_pending) then
+         status = CCPP_CTX_PENDING
+         return
+      end if
+      if (slots(i)%group_open) then
+         already_open = slots(i)%group_token == token
+         status = merge(CCPP_CTX_OK, CCPP_CTX_PENDING, already_open)
+         return
+      end if
+      slots(i)%group_open = .true.
+      slots(i)%group_token = token
+      slots(i)%group_checksum = 0_c_int64_t
+      status = CCPP_CTX_OK
+   end subroutine
+
+   !> \brief End the group exchange of an interval. Ending when none is open succeeds.
+   !> \param handle Context handle.
+   !> \param token Token the group was opened with.
+   !> \param status CCPP_CTX_PENDING when the open group belongs to another token.
+   subroutine ccpp_context_group_end(handle, token, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      integer(c_int), intent(out) :: status
+      type(registry_guard) :: guard
+      integer :: i
+      call guard%acquire()
+      i = checked_slot(handle)
+      status = CCPP_CTX_STALE
+      if (i == 0) return
+      status = CCPP_CTX_OK
+      if (.not. slots(i)%group_open) return
+      if (token /= slots(i)%group_token) then
+         status = CCPP_CTX_PENDING
+         return
+      end if
+      slots(i)%group_open = .false.
+      slots(i)%group_token = 0_c_int64_t
+   end subroutine
+
+   !> \brief Report whether a group exchange of this token is open.
+   !> \param handle Context handle.
+   !> \param token Interval token.
+   !> \param open True when a group opened with this token has not ended.
+   !> \param status Status code.
+   subroutine ccpp_context_group_is_open(handle, token, open, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      integer(c_int64_t), intent(in) :: token
+      logical, intent(out) :: open
+      integer(c_int), intent(out) :: status
+      type(registry_guard) :: guard
+      integer :: i
+      call guard%acquire()
+      open = .false.
+      i = checked_slot(handle)
+      status = CCPP_CTX_STALE
+      if (i == 0) return
+      open = slots(i)%group_open .and. slots(i)%group_token == token
+      status = CCPP_CTX_OK
+   end subroutine
+
+   !> \brief Return what a group keeps beside the three exchange buffers.
+   !> \param handle Context handle.
+   !> \param density The densities the group was gathered with: (column, level, CCPP_CTX_GROUP_DENSITIES).
+   !> \param checksum What identifies the host constituents the group was gathered from.
+   !> \param status Status code.
+   subroutine ccpp_context_group_buffers(handle, density, checksum, status)
+      type(ccpp_context_handle), intent(in) :: handle
+      real(c_double), pointer, contiguous, intent(out) :: density(:,:,:)
+      integer(c_int64_t), pointer, intent(out) :: checksum
+      integer(c_int), intent(out) :: status
+      type(registry_guard) :: guard
+      integer :: i
+      call guard%acquire()
+      nullify(density, checksum)
+      i = checked_slot(handle)
+      status = CCPP_CTX_STALE
+      if (i == 0) return
+      density => slots(i)%group_density
+      checksum => slots(i)%group_checksum
       status = CCPP_CTX_OK
    end subroutine
 

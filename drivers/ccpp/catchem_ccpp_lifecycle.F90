@@ -7,7 +7,7 @@ module catchem_ccpp
    use CATChem_API, only: CATChem_Host_Interval_v1, CATChem_Model
    use catchem_ccpp_context, only: ccpp_context_handle, catchem_ccpp_context_open_interval, &
                                    catchem_ccpp_context_close_interval, catchem_ccpp_context_model, &
-                                   CATCHEM_CONTEXT_SUCCESS
+                                   catchem_ccpp_context_group_is_open, CATCHEM_CONTEXT_SUCCESS
    implicit none
    private
    public :: catchem_ccpp_timestep_init, catchem_ccpp_timestep_final
@@ -98,6 +98,7 @@ contains
       real(fp), allocatable :: diagnostic_data(:, :, :)
       integer(c_int) :: status
       integer :: diagnostic_index, diagnostic_status
+      logical :: group_open
       real(c_double) :: diagnostic_maximum
       real(c_double) :: diagnostic_sum
       handle%id = context_id
@@ -108,6 +109,12 @@ contains
       if (status /= CATCHEM_CONTEXT_SUCCESS) then
          errmsg = 'CATChem could not close the host interval; a tendency contribution may remain unapplied.'
          errflg = int(status)
+         ! The usual cause: a suite group ran process schemes and never reached its closing scheme, so what
+         ! they computed is still in the context and the host does not have it.
+         call catchem_ccpp_context_group_is_open(handle, interval_token, group_open, status)
+         if (status == CATCHEM_CONTEXT_SUCCESS .and. group_open) errmsg = 'CATChem could not close the host '// &
+            'interval: a suite group ran process schemes without catchem_apply_tendency after them, so their '// &
+            'result was never written to the host.'
          return
       end if
       call catchem_ccpp_context_model(handle, model, status)

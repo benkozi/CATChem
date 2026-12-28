@@ -15,7 +15,9 @@ module catchem_ccpp_conversion
    integer(c_int), parameter, public :: CATCHEM_AIR_TOTAL_CONDENSATE = 3_c_int
    integer(c_int), parameter, public :: CATCHEM_CLASS_GAS = 1_c_int
    integer(c_int), parameter, public :: CATCHEM_CLASS_AEROSOL = 2_c_int
-   real(c_double), parameter :: M_DRY_AIR_KG_MOL = 0.0289647_c_double
+   !> Molar mass of dry air; public for the adapter's whole-layer conversion, which repeats the arithmetic
+   !! of catchem_gas_mass_ratio_to_dry_ppmv in a loop.
+   real(c_double), parameter, public :: M_DRY_AIR_KG_MOL = 0.0289647_c_double
    real(c_double), parameter :: AVOGADRO_MOL_INV = 6.02214076e23_c_double
    real(c_double), parameter :: R_DRY_AIR_J_KG_K = 287.05_c_double
    real(c_double), parameter :: R_WATER_VAPOR_J_KG_K = 461.5_c_double

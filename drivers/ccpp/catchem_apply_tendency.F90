@@ -1,12 +1,18 @@
-! CCPP update interstitial: apply this context's successful tendency once.
+! CCPP update interstitial: the closing scheme of a group of CATChem process schemes.
+!
+! A suite group's first process scheme converts the host's constituents to CATChem's units once; the group's
+! processes run on that state in the context; this scheme, listed once after them, converts every cell they
+! changed back to host units, writes the host's constituents and adds the group's increment to the host's
+! tendency array. Listed after each process instead (the older layout), it publishes each process on its
+! own: the same results to rounding, at one conversion round trip per process.
 module catchem_apply_tendency
    use iso_c_binding, only: c_int, c_int64_t, c_double
    use iso_fortran_env, only: output_unit
    use machine, only: kind_phys
    use catchem_ccpp_context, only: ccpp_context_handle, CATChem_Manifest_Species_v1
    use catchem_ccpp_context, only: catchem_ccpp_context_get_mapping, catchem_ccpp_context_species
-   use catchem_ccpp_context, only: catchem_ccpp_context_tendency_pending
-   use catchem_ccpp_adapter, only: catchem_ccpp_apply_tendency
+   use catchem_ccpp_context, only: catchem_ccpp_context_group_is_open
+   use catchem_ccpp_adapter, only: catchem_ccpp_group_publish
    use ccpp_host_constituents, only: ccpp_model_constituents_obj
    implicit none
    private
@@ -40,9 +46,10 @@ contains
       integer, allocatable :: host_species_index(:)
       real(kind_phys), allocatable :: state_before(:, :, :)
       real(kind_phys), allocatable :: full_state_before(:, :, :)
-      real(kind_phys) :: max_increment, invocation_duration
+      real(kind_phys) :: invocation_duration
+      real(c_double) :: max_increment
       integer(c_int) :: status
-      logical :: pending
+      logical :: open, published
       integer :: trace_status
       character(len=8) :: trace_switch
       if (loop_counter < 1 .or. loop_extent < 1 .or. loop_counter > loop_extent) then
@@ -53,13 +60,14 @@ contains
       invocation_duration = duration_seconds/real(loop_extent, kind_phys)
       handle%id = context_id
       handle%generation = context_generation
-      call catchem_ccpp_context_tendency_pending(handle, interval_token, pending, status)
+      ! With no group exchange open there is nothing to write: no process scheme ran since the last close.
+      call catchem_ccpp_context_group_is_open(handle, interval_token, open, status)
       if (status /= 0_c_int) then
-         errmsg = 'CATChem update scheme could not inspect the interval contribution state.'
+         errmsg = 'CATChem update scheme could not inspect the group exchange of the interval.'
          errflg = int(status)
          return
       end if
-      if (.not. pending) then
+      if (.not. open) then
          errmsg = ''
          errflg = 0
          return
@@ -70,17 +78,17 @@ contains
          errflg = int(status)
          return
       end if
-      allocate (state_before(size(constituents, 1), size(constituents, 2), size(host_species_index)))
-      state_before = constituents(:, :, host_species_index)
+      ! The ledger is a debugging aid: only it needs the state from before the update.
       call get_environment_variable('CATCHEM_BOUNDARY_LEDGER', trace_switch, status=trace_status)
       if (trace_status == 0 .and. trim(trace_switch) == '1') then
+         allocate (state_before(size(constituents, 1), size(constituents, 2), size(host_species_index)))
+         state_before = constituents(:, :, host_species_index)
          allocate (full_state_before(size(constituents, 1), size(constituents, 2), size(constituents, 3)))
          full_state_before = constituents
       end if
-      call catchem_ccpp_apply_tendency(handle, interval_token, real(invocation_duration, c_double), &
-                                       host_species_index, constituents, constituent_tendencies, errmsg, errflg)
-      if (errflg == 0) then
-         max_increment = maxval(abs(real(constituents(:, :, host_species_index) - state_before, c_double)))
+      call catchem_ccpp_group_publish(handle, interval_token, host_species_index, constituents, constituent_tendencies, &
+                                      published, max_increment, errmsg, errflg)
+      if (errflg == 0 .and. published) then
          write (output_unit, '(a,i0,a,i0,a,i0,a,i0,a,es24.16)') &
             'CATCHEM_HOST_UPDATE interval=', interval_token, ' contribution_token=', interval_token, &
             ' subcycle=', loop_counter, ' mapped_species=', size(host_species_index), &

@@ -253,6 +253,42 @@ if(CATCHEM_BUILD_CCPP)
     )
     add_test(NAME test_emis_list COMMAND test_emis_list)
     catchem_label_tests("ccpp;emissions" test_emis_list)
+
+    # The drivers' group exchange (convert once per group, publish once), built from the adapter and the
+    # two modules it needs, for the same reason: the whole interface library needs a generated host module.
+    add_executable(
+      test_ccpp_group_exchange
+      test_ccpp_group_exchange.F90
+      ${PROJECT_SOURCE_DIR}/drivers/ccpp/catchem_ccpp_conversion.F90
+      ${PROJECT_SOURCE_DIR}/drivers/ccpp/catchem_ccpp_context.F90
+      ${PROJECT_SOURCE_DIR}/drivers/ccpp/catchem_ccpp_adapter.F90
+    )
+    target_link_libraries(
+      test_ccpp_group_exchange
+      PRIVATE catchem_ccpp_test_stubs CATChem
+    )
+    # The test's own module directory comes first: the interface library writes modules of the same
+    # names into ${CMAKE_BINARY_DIR}/include, and a copy left there by another build must not be read.
+    target_include_directories(
+      test_ccpp_group_exchange
+      PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}/test_ccpp_group_exchange_modules
+        ${CMAKE_BINARY_DIR}/include
+        ${CMAKE_BINARY_DIR}/ccpp-test-modules
+    )
+    set_target_properties(
+      test_ccpp_group_exchange
+      PROPERTIES
+        Fortran_MODULE_DIRECTORY
+          ${CMAKE_CURRENT_BINARY_DIR}/test_ccpp_group_exchange_modules
+        LINKER_LANGUAGE Fortran
+    )
+    add_test(NAME test_ccpp_group_exchange COMMAND test_ccpp_group_exchange)
+    set_tests_properties(
+      test_ccpp_group_exchange
+      PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    catchem_label_tests("ccpp;context;dataflow" test_ccpp_group_exchange)
   endif()
 
   add_executable(test_ccpp_layout test_ccpp_layout.F90)

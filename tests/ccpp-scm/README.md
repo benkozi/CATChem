@@ -22,6 +22,16 @@ process is followed by `catchem_apply_tendency`. There is one process driver and
 per CATChem process; `_ps` suites vary surface forcing and reuse those same drivers. A process
 whose `activate` setting is false returns without importing its fields, and the following
 tendency update is a no-op when nothing was staged.
+`catchem_apply_tendency` is the closing scheme of a group exchange: the first process scheme after
+a close converts the host constituents to CATChem's units once, later process schemes run on that
+state in the context, and the closing scheme writes every changed cell to the host and adds the
+increment to the host tendency array. These suites close after every process, which this harness's
+per-process evidence needs; a host suite may instead list the closing scheme once at the end of
+each group (one conversion per group rather than per process). Nothing but CATChem's schemes may
+write the mapped constituents between a group's first process scheme and its closing scheme: the
+closing scheme refuses a host that changed, and the lifecycle scheme's timestep finalizer refuses
+an interval whose group was never closed. The `<process>_constituent_max_abs_delta` signals are
+debug output (`CATCHEM_CCPP_DEBUG=1`, which `run_case.py` sets).
 Each suite includes one `catchem_ccpp` lifecycle entry. CCPP invokes its timestep initializer
 and finalizer around the full suite interval; a second entry would begin the same interval twice.
 
