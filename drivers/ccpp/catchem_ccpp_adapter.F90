@@ -687,8 +687,8 @@ contains
             errflg = 1
             return
          end if
-         do col = 1, size(host, 1)
-            do lev = 1, size(host, 2)
+         do lev = 1, size(host, 2)
+            do col = 1, size(host, 1)
                ! FV3 tracer transport can leave small negative mixing ratios in
                ! the host state before the dycore filler. Mass/mole fractions are
                ! physically nonnegative, so clamp numerical-noise negatives to
@@ -788,8 +788,8 @@ contains
          end if
          amount_type = int(d%amount_type, c_int)
          air_basis = int(d%air_basis, c_int)
-         do col = 1, size(canonical, 1)
-            do lev = 1, size(canonical, 2)
+         do lev = 1, size(canonical, 2)
+            do col = 1, size(canonical, 1)
                value = canonical(col, lev, i)
                if (.not. ieee_is_finite(value)) then
                   errmsg = 'CATChem output contains a nonfinite value: '//trim(name)
@@ -954,8 +954,8 @@ contains
             call discard_staged_output(handle)
             return
          end if
-         do col = 1, size(after_canonical, 1)
-            do lev = 1, size(after_canonical, 2)
+         do lev = 1, size(after_canonical, 2)
+            do col = 1, size(after_canonical, 1)
                initial_value = real(before_host(col, lev, slot), c_double)
                final_value = real(after_host(col, lev, slot), c_double)
                if (.not. ieee_is_finite(initial_value)) then

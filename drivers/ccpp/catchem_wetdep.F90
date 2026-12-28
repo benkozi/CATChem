@@ -392,6 +392,9 @@ contains
       integer, intent(out) :: errflg
       integer :: column, edge, level, nlevels, lower
       real(kind_phys) :: p1, p2, f1, f2, fraction
+      ! One column at a time in contiguous storage: the search below reads a column's levels once per
+      ! interface, and in the host's arrays consecutive levels of a column are a whole level apart.
+      real(kind_phys), allocatable :: column_pressure(:), column_edges(:), column_flux(:)
       nlevels = size(pressure, 2)
       errflg = 0
       if (nlevels < 2 .or. size(flux_layer, 1) /= size(pressure, 1) .or. &
@@ -401,33 +404,37 @@ contains
          errflg = 1
          return
       end if
+      allocate (column_pressure(nlevels), column_edges(nlevels + 1), column_flux(nlevels))
       do column = 1, size(pressure, 1)
+         column_pressure = pressure(column, :)
+         column_edges = pressure_edges(column, :)
+         column_flux = flux_layer(column, :)
          do edge = 1, nlevels + 1
             lower = 0
             do level = 1, nlevels - 1
-               if ((pressure_edges(column, edge) - pressure(column, level))* &
-                   (pressure_edges(column, edge) - pressure(column, level + 1)) <= 0.0_kind_phys) then
+               if ((column_edges(edge) - column_pressure(level))* &
+                   (column_edges(edge) - column_pressure(level + 1)) <= 0.0_kind_phys) then
                   lower = level
                   exit
                end if
             end do
             if (lower == 0) then
-               if (abs(pressure_edges(column, edge) - pressure(column, 1)) < &
-                   abs(pressure_edges(column, edge) - pressure(column, nlevels))) then
+               if (abs(column_edges(edge) - column_pressure(1)) < &
+                   abs(column_edges(edge) - column_pressure(nlevels))) then
                   lower = 1
                else
                   lower = nlevels - 1
                end if
             end if
-            p1 = pressure(column, lower)
-            p2 = pressure(column, lower + 1)
-            f1 = flux_layer(column, lower)
-            f2 = flux_layer(column, lower + 1)
+            p1 = column_pressure(lower)
+            p2 = column_pressure(lower + 1)
+            f1 = column_flux(lower)
+            f2 = column_flux(lower + 1)
             if (abs(p2 - p1) <= tiny(p1)) then
                errflg = 1
                return
             end if
-            fraction = (pressure_edges(column, edge) - p1)/(p2 - p1)
+            fraction = (column_edges(edge) - p1)/(p2 - p1)
             flux_interface(column, edge) = f1 + fraction*(f2 - f1)
          end do
       end do
