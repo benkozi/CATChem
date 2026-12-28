@@ -163,6 +163,16 @@ namespace catchem {
         }
     }
 
+    void ExecutionPlan::publish_products(std::size_t index, const std::string& mechanism_identity,
+                                         std::uint64_t interval, std::size_t import_generation, StateManager& state) {
+        // Nothing to stamp: do not read the inputs. Every process but a product's producer is this case.
+        if (contracts_.at(index).produced_products.empty())
+            return;
+        const auto fields = input_field_fingerprints(index, state);
+        publish_products(index, mechanism_identity, interval, import_generation, input_fingerprint(index, fields),
+                         fields);
+    }
+
     void ExecutionPlan::invalidate_products(std::size_t index) noexcept {
         if (index >= contracts_.size())
             return;
@@ -189,7 +199,11 @@ namespace catchem {
     }
 
     std::uint64_t ExecutionPlan::input_fingerprint(std::size_t index, StateManager& state) const {
-        const auto fields = input_field_fingerprints(index, state);
+        return input_fingerprint(index, input_field_fingerprints(index, state));
+    }
+
+    std::uint64_t ExecutionPlan::input_fingerprint(std::size_t index,
+                                                   const std::unordered_map<std::string, std::uint64_t>& fields) const {
         std::uint64_t hash = 14695981039346656037ULL;
         const auto& process = contracts_.at(index);
         for (const auto& access : process.fields) {
@@ -209,6 +223,7 @@ namespace catchem {
                                                                                            StateManager& state) const {
         std::unordered_map<std::string, std::uint64_t> fields;
         const auto& process = contracts_.at(index);
+        ++input_fingerprint_passes_;
         for (const auto& access : process.fields) {
             if (!access.reads())
                 continue;

@@ -91,6 +91,21 @@ namespace catchem {
                               std::size_t import_generation, std::uint64_t input_fingerprint = 0,
                               const std::unordered_map<std::string, std::uint64_t>& input_fields = {});
         /**
+         * @brief Mark declared products current, fingerprinting the inputs the process read.
+         * @param index              0-based contract index of the producing process.
+         * @param mechanism_identity Mechanism fingerprint to stamp on the products.
+         * @param interval           Interval identity the publication belongs to.
+         * @param import_generation  State import generation of the inputs used.
+         * @param state              State whose current values are fingerprinted.
+         * @note A process that declares no product has nothing to stamp, so none of its
+         *       inputs is read: fingerprinting visits every byte of every input field,
+         *       and on a device build fetches each to the host first. A process with
+         *       products has its inputs read once; the process fingerprint is combined
+         *       from the per-field ones.
+         */
+        void publish_products(std::size_t index, const std::string& mechanism_identity, std::uint64_t interval,
+                              std::size_t import_generation, StateManager& state);
+        /**
          * @brief Invalidate products declared by one process.
          * @param index 0-based contract index; an out-of-range index is ignored.
          */
@@ -114,6 +129,16 @@ namespace catchem {
                                 std::size_t import_generation, std::uint64_t input_fingerprint = 0) const;
         /** @brief Fingerprint the values read by a producer contract. */
         std::uint64_t input_fingerprint(std::size_t index, StateManager& state) const;
+        /**
+         * @brief Combine per-field fingerprints into the fingerprint of one producer contract.
+         * @param index  0-based contract index.
+         * @param fields What input_field_fingerprints() returned for that contract.
+         * @return The value input_fingerprint(index, state) gives for the same state.
+         */
+        std::uint64_t input_fingerprint(std::size_t index,
+                                        const std::unordered_map<std::string, std::uint64_t>& fields) const;
+        /** @brief How many times the values of a contract's inputs have been read for fingerprints (statistics). */
+        std::size_t input_fingerprint_passes() const noexcept { return input_fingerprint_passes_; }
         /** @brief Fingerprint individual inputs read by one producer contract. */
         std::unordered_map<std::string, std::uint64_t> input_field_fingerprints(std::size_t index,
                                                                                 StateManager& state) const;
@@ -135,6 +160,7 @@ namespace catchem {
         std::vector<ProcessContract> contracts_;                      ///< Compiled contracts in execution order.
         ValidationIssueReport validation_;                            ///< Issues found by the last compile().
         std::unordered_map<std::string, ProductProvenance> products_; ///< Product name to latest provenance.
+        mutable std::size_t input_fingerprint_passes_ = 0;            ///< Passes over a contract's input values.
     };
 
 } // namespace catchem

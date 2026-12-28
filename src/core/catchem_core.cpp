@@ -321,9 +321,7 @@ namespace catchem {
             }
             execution_plan_.complete(index, *state_mgr);
             execution_plan_.publish_products(index, mechanism_identity, interval_identity,
-                                             state_mgr->current_import_generation(),
-                                             execution_plan_.input_fingerprint(index, *state_mgr),
-                                             execution_plan_.input_field_fingerprints(index, *state_mgr));
+                                             state_mgr->current_import_generation(), *state_mgr);
             if (verbose)
                 Logger::debug(state_mgr.get(), "Core process complete",
                               {{"step", std::to_string(last_outcome_.timestep)},
